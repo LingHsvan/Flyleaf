@@ -78,6 +78,13 @@ unsafe partial class Player
     public static bool ShouldRebufferOnLateVideo(int vDistanceMs, bool isExternalClockActive)
         => vDistanceMs < -50 && !isExternalClockActive;
 
+    /// <summary>
+    /// Returns true when video leading the clock beyond 2 seconds should re-enter BufferVASD.
+    /// When an external audio master clock is active, keep waiting so the external clock can catch up naturally.
+    /// </summary>
+    public static bool ShouldRebufferOnEarlyVideo(int vDistanceMs, bool isExternalClockActive)
+        => vDistanceMs > 2_000 && !isExternalClockActive;
+
     bool BufferVASD(SeekData dragSeek)
     {
         /* [Requires recoding]
@@ -463,19 +470,38 @@ unsafe partial class Player
                     continue;
                 }
 
-                dequeueRetries = MAX_DEQUEUE_RETRIES;
+                bool extClockChanged = false;
                 do
                 {
-                    if (status != Status.Playing || !seeks.IsEmpty)
+                    if (status != Status.Playing || !seeks.IsEmpty || (decoderHasEnded && vFrames.IsEmpty))
                         break;
 
+                    var dropExtClock = ExternalAudioClock;
+                    if ((dropExtClock is { IsActive: true }) != wasExternalAudio)
+                    {
+                        extClockChanged = true;
+                        break;
+                    }
+
+                    dequeueRetries = MAX_DEQUEUE_RETRIES;
                     while (!isVideoSwitch && status == Status.Playing && seeks.IsEmpty && !vFrames.TryDequeue(out vFrame) && dequeueRetries-- > 0)
+                    {
+                        if (decoderHasEnded || (ExternalAudioClock is { IsActive: true }) != wasExternalAudio)
+                            break;
                         Thread.Sleep(1);
+                    }
 
                     if (vFrame == null)
                         break;
 
-                    long dropElapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, ExternalAudioClock, startTicks, speed);
+                    dropExtClock = ExternalAudioClock;
+                    if ((dropExtClock is { IsActive: true }) != wasExternalAudio)
+                    {
+                        extClockChanged = true;
+                        break;
+                    }
+
+                    long dropElapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, dropExtClock, startTicks, speed);
                     int dropDistMs = ComputeVideoDistanceMs(vFrame.Timestamp, startTicks, dropElapsedTicks, speed);
                     if (dropDistMs >= 0)
                         break; // found
@@ -484,6 +510,13 @@ unsafe partial class Player
                     if (CanDebug) Log.Debug($"[V] Frame Dropped ({dropDistMs}:M)");
                     vFrame = null;
                 } while (true);
+
+                if (extClockChanged)
+                {
+                    vFrame = null;
+                    requiresBuffering = true;
+                    continue;
+                }
 
                 if (vFrame != null && !Renderer.RenderPlay(vFrame, secondField))
                 {
@@ -504,7 +537,7 @@ unsafe partial class Player
                         break;
 
                     // Late Frame (e.g. HLS wrapped and that's a keyframe?* -we might need to avoid disposing vFrame here)
-                    if (vDistanceMs > 2_000)
+                    if (ShouldRebufferOnEarlyVideo(vDistanceMs, isExternalNow))
                     {
                         requiresBuffering = true;
                         Log.Warn($"[V] Late Frame ({vDistanceMs})");
