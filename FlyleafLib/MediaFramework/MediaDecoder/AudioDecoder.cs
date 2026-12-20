@@ -123,11 +123,32 @@ public unsafe partial class AudioDecoder : DecoderBase
         expectingPts    = AV_NOPTS_VALUE;
         try { RawPacketFlushed?.Invoke(); } catch { }
     }
+    RawAudioPacketTap rawPacketTap;
+    Func<CancellationToken, bool> rawPacketBackpressureWait;
+
     /// <summary>Optional callback invoked before FFmpeg decodes each audio packet. Returning true bypasses software decoding.</summary>
-    public RawAudioPacketTap RawPacketTap { get; set; }
+    public RawAudioPacketTap RawPacketTap
+    {
+        get => Volatile.Read(ref rawPacketTap);
+        set
+        {
+            var previous = Interlocked.Exchange(ref rawPacketTap, value);
+            if (!ReferenceEquals(previous, value))
+                CancelRawBackpressureWait();
+        }
+    }
 
     /// <summary>Optional backpressure wait callback invoked before acquiring lockCodecCtx when RawPacketTap is set.</summary>
-    public Func<CancellationToken, bool> RawPacketBackpressureWait { get; set; }
+    public Func<CancellationToken, bool> RawPacketBackpressureWait
+    {
+        get => Volatile.Read(ref rawPacketBackpressureWait);
+        set
+        {
+            var previous = Interlocked.Exchange(ref rawPacketBackpressureWait, value);
+            if (!ReferenceEquals(previous, value))
+                CancelRawBackpressureWait();
+        }
+    }
 
     /// <summary>Raised when the audio decoder flushes queued packets (e.g., on seek).</summary>
     public event Action RawPacketFlushed;
@@ -346,33 +367,65 @@ public unsafe partial class AudioDecoder : DecoderBase
                         curRecorder.Write(av_packet_clone(packet), !OnVideoDemuxer);
                 }
 
-                if (RawPacketTap is { } tap && packet->data != null && packet->size > 0)
+                if (RawPacketTap != null && packet->data != null && packet->size > 0)
                 {
-                    var copied = new byte[packet->size];
-                    new ReadOnlySpan<byte>(packet->data, packet->size).CopyTo(copied);
-                    long rawTs = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
-                    long tsTicks = rawTs != AV_NOPTS_VALUE && AudioStream != null
-                        ? (long)(rawTs * AudioStream.Timebase) - demuxer.StartTime
-                        : 0;
-                    int tbNum = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Num : 1;
-                    int tbDen = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Den : 1000;
-                    var rawPacket = new RawAudioPacket(
-                        copied,
-                        packet->pts,
-                        packet->dts,
-                        packet->duration,
-                        tsTicks,
-                        tbNum,
-                        tbDen,
-                        AudioStream?.CodecID ?? AVCodecID.None,
-                        AudioStream?.SampleRate ?? 0,
-                        AudioStream?.Channels ?? 0);
-
-                    if (tap(in rawPacket))
+                    if (resyncWithVideoRequired)
                     {
-                        av_packet_unref(packet);
-                        av_packet_free(&packet);
-                        continue;
+                        Monitor.Exit(lockCodecCtx);
+                        while (VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
+                            Thread.Sleep(10);
+                        Monitor.Enter(lockCodecCtx);
+
+                        if (Status == Status.Stopped || Status == Status.Stopping || Status == Status.Pausing || Status == Status.Paused)
+                            continue;
+
+                        long videoStart = VideoDecoder.StartTime;
+                        if (resyncWithVideoRequired && videoStart != AV_NOPTS_VALUE)
+                        {
+                            long syncRawTs = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+                            if (syncRawTs != AV_NOPTS_VALUE && AudioStream != null)
+                            {
+                                long endTs = (long)((syncRawTs + Math.Max(0, packet->duration)) * AudioStream.Timebase) - demuxer.StartTime + Delay;
+                                if (endTs < videoStart)
+                                {
+                                    if (CanTrace) Log.Trace($"Drops raw packet {TicksToTime(endTs)} (< V: {TicksToTime(videoStart)})");
+                                    av_packet_unref(packet);
+                                    av_packet_free(&packet);
+                                    continue;
+                                }
+                                resyncWithVideoRequired = false;
+                            }
+                        }
+                    }
+
+                    if (RawPacketTap is { } tap)
+                    {
+                        var copied = new byte[packet->size];
+                        new ReadOnlySpan<byte>(packet->data, packet->size).CopyTo(copied);
+                        long rawTs = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+                        long tsTicks = rawTs != AV_NOPTS_VALUE && AudioStream != null
+                            ? (long)(rawTs * AudioStream.Timebase) - demuxer.StartTime
+                            : AV_NOPTS_VALUE;
+                        int tbNum = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Num : 1;
+                        int tbDen = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Den : 1000;
+                        var rawPacket = new RawAudioPacket(
+                            copied,
+                            packet->pts,
+                            packet->dts,
+                            packet->duration,
+                            tsTicks,
+                            tbNum,
+                            tbDen,
+                            AudioStream?.CodecID ?? AVCodecID.None,
+                            AudioStream?.SampleRate ?? 0,
+                            AudioStream?.Channels ?? 0);
+
+                        if (tap(in rawPacket))
+                        {
+                            av_packet_unref(packet);
+                            av_packet_free(&packet);
+                            continue;
+                        }
                     }
                 }
 

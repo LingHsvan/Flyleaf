@@ -180,10 +180,51 @@ public unsafe partial class Renderer
         {
             if (D3ApplyViewport(viewport, width, height, out var padding))
             {
-                chain.VPOV ??= vd.CreateVideoProcessorOutputView(chain.BackBuffer, ve, vpovd);
                 vpsa[0].InputSurface = frame.VPIV;
                 vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
-                D3Blt(chain.VPOV, chain.BackBuffer, chain.BackBufferRtv, padding, ref chain.D3Padding);
+                if (TrueHDR && chain.HDR)
+                {
+                    if (!TryRenderTrueHdrBridge(chain.BackBufferRtv, (uint)width, (uint)height, padding, ref chain.D3Padding, ref chain.TrueHdrSurface))
+                    {
+                        context.ClearRenderTargetView(chain.BackBufferRtv, ucfg.flBackColor);
+                        if (SwapChain.HDR)
+                            VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        chain.VPOV ??= vd.CreateVideoProcessorOutputView(chain.BackBuffer, ve, vpovd);
+                    }
+                    catch (SharpGen.Runtime.SharpGenException) when (chain.HDR)
+                    {
+                        chain.VPOV = null;
+                    }
+
+                    if (chain.VPOV != null)
+                    {
+                        bool restoreTrueHdr = TrueHDR && !chain.HDR;
+                        if (restoreTrueHdr)
+                            SetTrueHdrOutputState(false);
+                        try
+                        {
+                            D3Blt(chain.VPOV, chain.BackBuffer, chain.BackBufferRtv, padding, ref chain.D3Padding);
+                        }
+                        finally
+                        {
+                            if (restoreTrueHdr && !SetTrueHdrOutputState(true))
+                            {
+                                trueHdrFaulted = true;
+                                DisableTrueHdrD3();
+                                if (SwapChain.HDR)
+                                    VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
+                            }
+                        }
+                    }
+                    else
+                        context.ClearRenderTargetView(chain.BackBufferRtv, ucfg.flBackColor);
+                }
             }
             else
                 context.ClearRenderTargetView(chain.BackBufferRtv, ucfg.flBackColor);

@@ -1021,12 +1021,15 @@ public unsafe partial class Renderer
 
             if (vpRequests.HasFlag(VPRequestType.Deinterlace))
                 D3Deinterlace();
+
+            if (vpRequests.HasFlag(VPRequestType.UpdateHDR) && hdrBuffer != null)
+                context.UpdateSubresource(hdrData, hdrBuffer);
         }
     }
-    void D3Render(VideoFrame frame, bool secondField)
+    bool D3Render(VideoFrame frame, bool secondField)
     {
         if (frame.VPIV == null)
-            return; // TODO: when we dispose on switch
+            return false; // TODO: when we dispose on switch
 
         /* [Undocumented Deinterlace]
          * Currently we don't use Past/Future frames so we consider only Bob/Weave methods (we also consider that are supported by D3D11VP)
@@ -1046,12 +1049,24 @@ public unsafe partial class Renderer
                     ucfg.OnD2DDraw(this, context2d);
 
                 D3SubsRender(frame.Timestamp);
-                return;
+                return true;
             }
 
+            trueHdrFaulted = true;
             DisableTrueHdrD3();
             if (SwapChain.HDR)
-                VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: false);
+            {
+                UpdateHDRSwapchain();
+                D3SetSize();
+                D3SetViewport(ControlWidth, ControlHeight, false);
+                vpRequests &= ~(VPRequestType.UpdateSwapChain | VPRequestType.Resize | VPRequestType.Viewport);
+
+                if (SwapChain.HDR || !SwapChain.CanPresent || !d3CanPresent || SwapChain.VPOV == null)
+                {
+                    VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
+                    return false;
+                }
+            }
         }
 
         PostProcessSurface surface = null;
@@ -1060,7 +1075,7 @@ public unsafe partial class Renderer
 
         var targetVpov = surface?.VPOV ?? SwapChain.VPOV;
         if (targetVpov == null)
-            return;
+            return false;
 
         D3Blt(targetVpov, surface?.Texture ?? SwapChain.BackBuffer,
               surface?.RTV ?? SwapChain.BackBufferRtv, d3PaddingBlit, ref d3Padding);
@@ -1077,6 +1092,7 @@ public unsafe partial class Renderer
             ucfg.OnD2DDraw(this, context2d);
 
         D3SubsRender(frame.Timestamp);
+        return true;
     }
     void D3Render(ID3D11VideoProcessorInputView srv, ID3D11VideoProcessorOutputView output,
                   ID3D11Texture2D texture, ID3D11RenderTargetView rtv, RawRect view, bool secondField = false)

@@ -209,6 +209,7 @@ public unsafe partial class Renderer
             Frames.SetRendererFrame(null);
         
         scfg = videoStream;
+        trueHdrFaulted = false;
         Interlocked.And(ref pendingVPRequests, ~(int)VPRequestType.ReConfigVP);
         VPConfigHelper(true, frame);
 
@@ -317,7 +318,7 @@ public unsafe partial class Renderer
         // Restore the default after a format that only permits shader reads.
         txtDesc[0].BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget;
         var oldVP       = VideoProcessor;
-        var vpRequests  = VPRequestType.RotationFlip | VPRequestType.Crop | VPRequestType.UpdatePS | VPRequestType.UpdateSwapChain; // TBR: we should set them all here as we don't compare with previous states
+        var vpRequests  = VPRequestType.RotationFlip | VPRequestType.Crop | VPRequestType.UpdatePS | VPRequestType.UpdateHDR | VPRequestType.UpdateSwapChain; // TBR: we should set them all here as we don't compare with previous states
         var processor = VPSelection(out canFL, out var d3Input);
         if (processor == VideoProcessors.D3D11 && d3Input.PackPlanes && !D3EnsurePackPipeline())
             processor = VPSelection(out canFL, out d3Input);
@@ -508,13 +509,17 @@ public unsafe partial class Renderer
         }
 
         bool prevSwapChainHdr = !SwapChain.Disposed && SwapChain.HDR;
+        bool attemptedSetHdr = false;
 
         if (SwapChain.Disposed)
             enabled = false;
         else
         {
             if (SwapChain.HDR != enabled)
+            {
+                attemptedSetHdr = true;
                 SwapChain.SetHDR(enabled);
+            }
 
             enabled = SwapChain.HDR;
         }
@@ -522,14 +527,16 @@ public unsafe partial class Renderer
         if (!enabled && TrueHDR)
             DisableTrueHdrD3();
 
-        if (hdrSwapchain != enabled || prevSwapChainHdr != enabled)
+        bool modeChanged = hdrSwapchain != enabled || prevSwapChainHdr != enabled;
+        if (modeChanged)
         {
             hdrSwapchain = enabled;
             FLUpdateTargetNits();
-
-            if (VideoProcessor == VideoProcessors.D3D11)
-                vpRequests |= VPRequestType.Resize;
         }
+
+        if (VideoProcessor == VideoProcessors.D3D11 &&
+            (modeChanged || attemptedSetHdr || (!TrueHDR && !SwapChain.Disposed && SwapChain.VPOV == null)))
+            vpRequests |= VPRequestType.Resize;
     }
 
     IDXGIOutput GetCurrentOutput()

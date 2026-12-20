@@ -106,7 +106,12 @@ public unsafe partial class Renderer
 
                     presentPrimary = SwapChain.CanPresent && d3CanPresent;
                     if (presentPrimary && Frames.RendererFrame != null)
-                        { D3Render(Frames.RendererFrame, lastOutputField); needsClear = false; }
+                    {
+                        if (D3Render(Frames.RendererFrame, lastOutputField))
+                            needsClear = false;
+                        else
+                            presentPrimary = false;
+                    }
                 }
                 else
                 {
@@ -201,10 +206,7 @@ public unsafe partial class Renderer
                         return RenderPlay(frame, secondField, uncached);
 
                     if (SwapChain.CanPresent && d3CanPresent)
-                    {
-                        D3Render(frame, secondField);
-                        primaryDrewFrame = true;
-                    }
+                        primaryDrewFrame = D3Render(frame, secondField);
                     else if (!HasSecondaryOutput())
                     {
                         if (uncached) frame.Dispose();

@@ -50,6 +50,9 @@ public unsafe partial class Renderer
                 {
                     vc.VideoProcessorGetStreamDestRect  (vp, 0, out _, out var d3destOld);
                     vc.VideoProcessorGetOutputTargetRect(vp,    out _, out var d3outOld);
+                    bool restoreTrueHdr = TrueHDR;
+                    if (restoreTrueHdr)
+                        SetTrueHdrOutputState(false);
 
                     try
                     {
@@ -61,6 +64,13 @@ public unsafe partial class Renderer
                     }
                     finally
                     {
+                        if (restoreTrueHdr && !SetTrueHdrOutputState(true))
+                        {
+                            trueHdrFaulted = true;
+                            DisableTrueHdrD3();
+                            if (SwapChain.HDR)
+                                VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
+                        }
                         vc.VideoProcessorSetStreamDestRect  (vp, 0, true, d3destOld);
                         vc.VideoProcessorSetOutputTargetRect(vp,    true, d3outOld);
                     }
