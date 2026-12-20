@@ -348,6 +348,7 @@ public unsafe partial class Renderer
                 if (oldVP == VideoProcessors.D3D11)
                 {
                     DisableSuperRes();
+                    DisableTrueHdrD3();
                     SwapChain.VPOV?.Dispose();
                     context.VSSetShader(vsMain);
                     psIdPrev = null;
@@ -508,6 +509,8 @@ public unsafe partial class Renderer
         if (hdrSwapchain != enabled)
         {
             hdrSwapchain = enabled;
+            if (!enabled && TrueHDR)
+                DisableTrueHdrD3();
             FLUpdateTargetNits();
 
             if (VideoProcessor == VideoProcessors.D3D11)

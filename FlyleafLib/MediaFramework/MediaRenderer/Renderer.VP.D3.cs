@@ -217,6 +217,9 @@ public unsafe partial class Renderer
             vc.VideoProcessorSetOutputColorSpace(vp, d3ColorOut);
         }
 
+        trueHdrSurface?.Dispose();
+        trueHdrSurface = null;
+
         if (IsTrueHdrEligibleForInput())
             TryEnableTrueHdrD3();
         else if (TrueHDR)
@@ -827,8 +830,18 @@ public unsafe partial class Renderer
 
         SwapChain.VPOV?.Dispose();
         SwapChain.VPOV = null;
+        trueHdrSurface?.Dispose();
+        trueHdrSurface = null;
         SetSize();
-        SwapChain.VPOV = vd.CreateVideoProcessorOutputView(SwapChain.BackBuffer, ve, vpovd);
+        try
+        {
+            SwapChain.VPOV = vd.CreateVideoProcessorOutputView(SwapChain.BackBuffer, ve, vpovd);
+        }
+        catch (SharpGen.Runtime.SharpGenException) when (SwapChain.HDR)
+        {
+            // 部分驱动拒绝在 FP16 scRGB 后缓冲上直接创建 D3D11 VPOV，改由 TrueHDR 桥接或降级路径处理
+            SwapChain.VPOV = null;
+        }
         vc.VideoProcessorSetOutputTargetRect(vp, true, new(0, 0, ControlWidth, ControlHeight));
     }
     void D3SetRotationFlip()
@@ -1024,9 +1037,10 @@ public unsafe partial class Renderer
         vpsa[0].InputSurface= frame.VPIV;
         vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
 
-        if (TrueHDR && SwapChain.HDR && SwapChain.BackBuffer is { } trueHdrBackBuffer)
+        if (TrueHDR)
         {
-            if (TryRenderTrueHdrBridge(SwapChain.BackBufferRtv, trueHdrBackBuffer.Description.Width, trueHdrBackBuffer.Description.Height))
+            if (SwapChain.HDR && SwapChain.BackBuffer is { } trueHdrBackBuffer &&
+                TryRenderTrueHdrBridge(SwapChain.BackBufferRtv, trueHdrBackBuffer.Description.Width, trueHdrBackBuffer.Description.Height))
             {
                 if (context2d != null)
                     ucfg.OnD2DDraw(this, context2d);
@@ -1034,13 +1048,21 @@ public unsafe partial class Renderer
                 D3SubsRender(frame.Timestamp);
                 return;
             }
+
+            DisableTrueHdrD3();
+            if (SwapChain.HDR)
+                VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: false);
         }
 
         PostProcessSurface surface = null;
         if (postProcessor != null && SwapChain.BackBuffer is { } backBuffer)
             surface = GetPostProcessSurface(false, backBuffer.Description.Width, backBuffer.Description.Height);
 
-        D3Blt(surface?.VPOV ?? SwapChain.VPOV, surface?.Texture ?? SwapChain.BackBuffer,
+        var targetVpov = surface?.VPOV ?? SwapChain.VPOV;
+        if (targetVpov == null)
+            return;
+
+        D3Blt(targetVpov, surface?.Texture ?? SwapChain.BackBuffer,
               surface?.RTV ?? SwapChain.BackBufferRtv, d3PaddingBlit, ref d3Padding);
 
         if (surface != null)
@@ -1067,11 +1089,14 @@ public unsafe partial class Renderer
     }
 
     void D3Blt(ID3D11VideoProcessorOutputView output, ID3D11Texture2D texture,
-               ID3D11RenderTargetView rtv, D3PaddingBlit? padding, ref D3PaddingSurface cache)
+               ID3D11RenderTargetView rtv, D3PaddingBlit? padding, ref D3PaddingSurface cache,
+               bool throwOnError = false)
     {
         if (padding is not { } region)
         {
-            vc.VideoProcessorBlt(vp, output, 0, 1, vpsa);
+            var res = vc.VideoProcessorBlt(vp, output, 0, 1, vpsa);
+            if (throwOnError)
+                res.CheckError();
             return;
         }
 

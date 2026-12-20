@@ -41,6 +41,24 @@ unsafe partial class Player
     }
 
     /// <summary>
+    /// Re-anchors <paramref name="startTicks"/> from <paramref name="externalClock"/> when active and discontinuous,
+    /// clearing <see cref="IExternalAudioClock.IsDiscontinuous"/> once consumed.
+    /// </summary>
+    public static bool TryReanchorExternalClock(
+        IExternalAudioClock externalClock,
+        long fallbackFrameTicks,
+        ref long startTicks)
+    {
+        if (externalClock is not { IsActive: true, IsDiscontinuous: true })
+            return false;
+
+        long extPos = externalClock.GetPositionTicks();
+        startTicks = extPos >= 0 ? extPos : Math.Max(0, fallbackFrameTicks);
+        externalClock.IsDiscontinuous = false;
+        return true;
+    }
+
+    /// <summary>
     /// Computes signed presentation distance in milliseconds between a video frame and the active master clock.
     /// </summary>
     public static int ComputeVideoDistanceMs(
@@ -251,6 +269,7 @@ unsafe partial class Player
         int vDistanceMs, dDistanceMs;
         long elapsedTicks;
         bool refreshed = false;
+        bool wasExternalAudio = false;
         SeekData seekData;
         List<SubtitlesFrame> textCues = [];
 
@@ -363,13 +382,23 @@ unsafe partial class Player
                 if (Stats)
                     framesDisplayedDwmStart = Renderer.SwapChain.GetFrameStatistics().PresentCount;
 
-                startTicks = vFrame.Timestamp;
+                if (ExternalAudioClock is { IsActive: true } extClockStart)
+                {
+                    long extPos = extClockStart.GetPositionTicks();
+                    startTicks = extPos >= 0 ? extPos : vFrame.Timestamp;
+                    extClockStart.IsDiscontinuous = false;
+                    wasExternalAudio = true;
+                    UpdateCurTime(startTicks, true);
+                }
+                else
+                {
+                    startTicks = vFrame.Timestamp;
+                    wasExternalAudio = false;
+                }
                 OnBufferingCompleted();
                 if (CanInfo) Log.Info($"[V] Started at {TicksToTimeMini(vFrame.Timestamp)}]" + (aFrame == null ? "" : $" [A: {TicksToTimeMini(aFrame.Timestamp)}]"));
                 sw.Restart();
-                if (ExternalAudioClock is { IsActive: true } extClockStart)
-                    extClockStart.IsDiscontinuous = false;
-                else
+                if (!wasExternalAudio)
                     StartScreamerVASDAudio();
             }
 
@@ -398,11 +427,16 @@ unsafe partial class Player
 
             // Valid for Present | -3 to 2 (5ms breath)
             var extClock = ExternalAudioClock;
-            if (extClock is { IsActive: true, IsDiscontinuous: true })
+            bool isExternalNow = extClock is { IsActive: true };
+            if (isExternalNow != wasExternalAudio)
             {
-                extClock.IsDiscontinuous = false;
                 requiresBuffering = true;
                 continue;
+            }
+            if (TryReanchorExternalClock(extClock, vFrame.Timestamp, ref startTicks))
+            {
+                sw.Restart();
+                UpdateCurTime(startTicks, false);
             }
             elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, extClock, startTicks, speed);
             vDistanceMs  = ComputeVideoDistanceMs(vFrame.Timestamp, startTicks, elapsedTicks, speed);
@@ -416,7 +450,7 @@ unsafe partial class Player
                 secondField = false;
                 framesFailed++;
 
-                if (vDistanceMs < -50)// || GetBufferedDuration() < Config.Playback.MinBufferDuration / 2)
+                if (vDistanceMs < -50 && !(isExternalNow && vDistanceMs > -2_000))// || GetBufferedDuration() < Config.Playback.MinBufferDuration / 2)
                 {
                     requiresBuffering = true;
                     continue;
@@ -465,18 +499,26 @@ unsafe partial class Player
                         requiresBuffering = true;
                         Log.Warn($"[V] Late Frame ({vDistanceMs})");
                     }
-
-                    // Keep ~60fps Idle refresh | TBR: We could avoid preparing frame too early -for slow fps- (as we discard it here)
-                    else if (vDistanceMs > 16 && Renderer.RefreshPlay(secondField))
-                    {
-                        if (CanTrace) Log.Trace($"[V] Refreshing {TicksToTime(vFrame.Timestamp)}{(secondField ? " | SF" : "")}");
-                        framesDisplayed++;
-                        refreshed = true;
-                    }
-                    
-                    // Sleep 10ms and recalculate distance
                     else
-                        Thread.Sleep(10);
+                    {
+                        if (isExternalNow)
+                        {
+                            long extNow = startTicks + (long)(elapsedTicks * (speed > 0 ? speed : 1.0));
+                            if (extNow > curTime && extNow <= vFrame.Timestamp)
+                                UpdateCurTime(extNow, false);
+                        }
+
+                        // Keep ~60fps Idle refresh | TBR: We could avoid preparing frame too early -for slow fps- (as we discard it here)
+                        if (vDistanceMs > 16 && Renderer.RefreshPlay(secondField))
+                        {
+                            if (CanTrace) Log.Trace($"[V] Refreshing {TicksToTime(vFrame.Timestamp)}{(secondField ? " | SF" : "")}");
+                            framesDisplayed++;
+                            refreshed = true;
+                        }
+                        // Sleep 10ms and recalculate distance
+                        else
+                            Thread.Sleep(10);
+                    }
 
                     continue;
                 }
@@ -531,7 +573,7 @@ unsafe partial class Player
             // Subs | Data (just transfered for now TBR - might lose sync with video above)
             if (Subtitles.isOpened)
             {
-                elapsedTicks = (long)(sw.ElapsedTicks * SWFREQ_TO_TICKS);
+                elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, ExternalAudioClock, startTicks, speed);
                 long subtitleTime = startTicks + (long)(elapsedTicks * speed);
                 if (sFramePrev is { } previous && subtitleTime >= previous.Timestamp + previous.duration * 10000L)
                 {
@@ -570,7 +612,7 @@ unsafe partial class Player
 
             if (Data.isOpened)
             {
-                elapsedTicks = (long)(sw.ElapsedTicks * SWFREQ_TO_TICKS);
+                elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, ExternalAudioClock, startTicks, speed);
 
                 if (dFrame == null && !isDataSwitch)
                     DataDecoder.Frames.TryPeek(out dFrame);

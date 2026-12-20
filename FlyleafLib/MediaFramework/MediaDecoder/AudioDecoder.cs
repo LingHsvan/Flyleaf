@@ -120,6 +120,7 @@ public unsafe partial class AudioDecoder : DecoderBase
 
         filledFromCodec = false;
         expectingPts    = AV_NOPTS_VALUE;
+        try { RawPacketFlushed?.Invoke(); } catch { }
     }
     /// <summary>Optional callback invoked before FFmpeg decodes each audio packet. Returning true bypasses software decoding.</summary>
     public RawAudioPacketTap RawPacketTap { get; set; }
@@ -144,12 +145,13 @@ public unsafe partial class AudioDecoder : DecoderBase
                 resyncWithVideoRequired = !VideoDecoder.Disposed;
                 expectingPts = AV_NOPTS_VALUE;
                 DisposeFrames();
-                avcodec_flush_buffers(codecCtx);
+                if (codecCtx != null)
+                    avcodec_flush_buffers(codecCtx);
                 if (filterGraph != null)
                     SetupFilters();
             }
 
-        RawPacketFlushed?.Invoke();
+        try { RawPacketFlushed?.Invoke(); } catch { }
     }
 
     protected override void RunInternal()
@@ -246,6 +248,7 @@ public unsafe partial class AudioDecoder : DecoderBase
                 }
             }
 
+            packet = null;
             Monitor.Enter(lockCodecCtx);
             try
             {
@@ -269,8 +272,9 @@ public unsafe partial class AudioDecoder : DecoderBase
                 {
                     var copied = new byte[packet->size];
                     new ReadOnlySpan<byte>(packet->data, packet->size).CopyTo(copied);
-                    long tsTicks = packet->pts != AV_NOPTS_VALUE && AudioStream != null
-                        ? (long)(packet->pts * AudioStream.Timebase) - demuxer.StartTime
+                    long rawTs = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+                    long tsTicks = rawTs != AV_NOPTS_VALUE && AudioStream != null
+                        ? (long)(rawTs * AudioStream.Timebase) - demuxer.StartTime
                         : 0;
                     int tbNum = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Num : 1;
                     int tbDen = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Den : 1000;
@@ -288,12 +292,14 @@ public unsafe partial class AudioDecoder : DecoderBase
 
                     if (tap(in rawPacket))
                     {
+                        av_packet_unref(packet);
                         av_packet_free(&packet);
                         continue;
                     }
                 }
 
                 ret = avcodec_send_packet(codecCtx, packet);
+                av_packet_unref(packet);
                 av_packet_free(&packet);
 
                 if (ret != 0 && ret != AVERROR(EAGAIN))
@@ -408,6 +414,11 @@ public unsafe partial class AudioDecoder : DecoderBase
                 Log.Debug(ex.ToString());
             } finally
             {
+                if (packet != null)
+                {
+                    av_packet_unref(packet);
+                    av_packet_free(&packet);
+                }
                 Monitor.Exit(lockCodecCtx);
             }
         } while (Status == Status.Running);

@@ -71,10 +71,10 @@ public unsafe partial class Renderer
             const float c2 = (2413.0 / 4096.0) * 32.0;
             const float c3 = (2392.0 / 4096.0) * 32.0;
 
-            float3 p = pow(max(pq, 0.0), 1.0 / m2);
+            float3 p = pow(saturate(pq), 1.0 / m2);
             float3 num = max(p - c1, 0.0);
             float3 den = max(c2 - c3 * p, 1e-6);
-            return pow(num / den, 1.0 / m1) * 10000.0;
+            return pow(max(num / den, 0.0), 1.0 / m1) * 10000.0;
         }
 
         float3 Bt2020ToBt709(float3 c) {
@@ -211,6 +211,9 @@ public unsafe partial class Renderer
             RaiseUI(nameof(TrueHDR));
         }
 
+        trueHdrSurface?.Dispose();
+        trueHdrSurface = null;
+
         try
         {
             if (vc != null && vp != null && gpuAdapter?.Vendor == GPUVendor.Nvidia && trueHdrNvidiaAvailable)
@@ -267,9 +270,11 @@ public unsafe partial class Renderer
             if (!EnsureTrueHdrResources(width, height))
                 return false;
 
-            D3Blt(trueHdrSurface.VPOV, trueHdrSurface.Texture, trueHdrSurface.RTV, d3PaddingBlit, ref d3Padding);
+            D3Blt(trueHdrSurface.VPOV, trueHdrSurface.Texture, trueHdrSurface.RTV, d3PaddingBlit, ref d3Padding, throwOnError: true);
 
             context.OMSetRenderTargets(dstRtv);
+            context.OMSetBlendState(null);
+            context.RSSetState(null);
             context.RSSetViewport(0, 0, width, height);
             context.IASetInputLayout(null);
             context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
@@ -278,19 +283,29 @@ public unsafe partial class Renderer
             context.PSSetShaderResource(0, trueHdrSurface.SRV);
             context.PSSetSampler(0, trueHdrSampler);
             context.Draw(3, 0);
-
-            // Unbind SRV immediately so the next frame's VideoProcessorBlt can write safely
-            context.PSSetShaderResource(0, null);
-            context.OMSetRenderTargets(dstRtv);
             return true;
         }
         catch (Exception ex)
         {
             Log.Warn($"[TrueHDR] PQ10->scRGB bridge failed ({ex.Message}); falling back to SDR D3D11VP.");
-            try { context.PSSetShaderResource(0, null); } catch { }
             trueHdrFaulted = true;
             DisableTrueHdrD3();
             return false;
+        }
+        finally
+        {
+            // Unbind SRV and restore shared Flyleaf immediate-context state on both success and failure
+            try
+            {
+                context.PSSetShaderResource(0, null);
+                context.PSSetShader(null);
+                context.VSSetShader(vsMain);
+                context.IASetInputLayout(inputLayout);
+                context.PSSetSampler(0, samplerLinear);
+                context.RSSetViewport(Viewport);
+                context.OMSetRenderTargets(dstRtv);
+            }
+            catch { }
         }
     }
 
