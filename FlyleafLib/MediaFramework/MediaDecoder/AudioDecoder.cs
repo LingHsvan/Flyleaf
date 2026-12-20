@@ -121,6 +121,12 @@ public unsafe partial class AudioDecoder : DecoderBase
         filledFromCodec = false;
         expectingPts    = AV_NOPTS_VALUE;
     }
+    /// <summary>Optional callback invoked before FFmpeg decodes each audio packet. Returning true bypasses software decoding.</summary>
+    public RawAudioPacketTap RawPacketTap { get; set; }
+
+    /// <summary>Raised when the audio decoder flushes queued packets (e.g., on seek).</summary>
+    public event Action RawPacketFlushed;
+
     public void DisposeFrames() => Frames = new();
     public void Flush()
     {
@@ -142,6 +148,8 @@ public unsafe partial class AudioDecoder : DecoderBase
                 if (filterGraph != null)
                     SetupFilters();
             }
+
+        RawPacketFlushed?.Invoke();
     }
 
     protected override void RunInternal()
@@ -255,6 +263,34 @@ public unsafe partial class AudioDecoder : DecoderBase
 
                     if (recGotKeyframe)
                         curRecorder.Write(av_packet_clone(packet), !OnVideoDemuxer);
+                }
+
+                if (RawPacketTap is { } tap && packet->data != null && packet->size > 0)
+                {
+                    var copied = new byte[packet->size];
+                    new ReadOnlySpan<byte>(packet->data, packet->size).CopyTo(copied);
+                    long tsTicks = packet->pts != AV_NOPTS_VALUE && AudioStream != null
+                        ? (long)(packet->pts * AudioStream.Timebase) - demuxer.StartTime
+                        : 0;
+                    int tbNum = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Num : 1;
+                    int tbDen = AudioStream?.AVStream != null ? AudioStream.AVStream->time_base.Den : 1000;
+                    var rawPacket = new RawAudioPacket(
+                        copied,
+                        packet->pts,
+                        packet->dts,
+                        packet->duration,
+                        tsTicks,
+                        tbNum,
+                        tbDen,
+                        AudioStream?.CodecID ?? AVCodecID.None,
+                        AudioStream?.SampleRate ?? 0,
+                        AudioStream?.Channels ?? 0);
+
+                    if (tap(in rawPacket))
+                    {
+                        av_packet_free(&packet);
+                        continue;
+                    }
                 }
 
                 ret = avcodec_send_packet(codecCtx, packet);
