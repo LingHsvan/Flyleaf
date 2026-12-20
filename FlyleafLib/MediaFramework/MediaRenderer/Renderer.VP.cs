@@ -483,7 +483,12 @@ public unsafe partial class Renderer
         }
 
         if (hdrStateUpdated)
-            VPRequest(VPRequestType.UpdateSwapChain, execute: false);
+        {
+            var req = VPRequestType.UpdateSwapChain;
+            if (scfg != null && ReferenceEquals(scfg, VideoDecoder.VideoStream) && VideoProcessor != VPSelection(out _, out _))
+                req |= VPRequestType.ReConfigVP;
+            VPRequest(req, execute: false);
+        }
 
         if (updated)
             FLUpdateTargetNits();
@@ -495,7 +500,15 @@ public unsafe partial class Renderer
     void UpdateHDRSwapchain()
     {
         bool enabled = CanHDRDisplay;
-        
+
+        if (enabled && VideoProcessor == VideoProcessors.D3D11 && !TrueHDR)
+        {
+            if (!IsTrueHdrEligibleForInput() || !TryEnableTrueHdrD3())
+                enabled = false;
+        }
+
+        bool prevSwapChainHdr = !SwapChain.Disposed && SwapChain.HDR;
+
         if (SwapChain.Disposed)
             enabled = false;
         else
@@ -506,11 +519,12 @@ public unsafe partial class Renderer
             enabled = SwapChain.HDR;
         }
 
-        if (hdrSwapchain != enabled)
+        if (!enabled && TrueHDR)
+            DisableTrueHdrD3();
+
+        if (hdrSwapchain != enabled || prevSwapChainHdr != enabled)
         {
             hdrSwapchain = enabled;
-            if (!enabled && TrueHDR)
-                DisableTrueHdrD3();
             FLUpdateTargetNits();
 
             if (VideoProcessor == VideoProcessors.D3D11)

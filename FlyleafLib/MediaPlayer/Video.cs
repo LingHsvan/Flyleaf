@@ -75,6 +75,9 @@ public class Video : NotifyPropertyChanged
     public uint         FramesDisplayed { get => _FramesDisplayed;   internal set => Set(ref _FramesDisplayed, value); }
     internal uint   _FramesDisplayed;
 
+    /// <summary>Lightweight atomic presented frame count (always updated without Player.Stats / Engine.Config.UIRefresh).</summary>
+    public long         FramesPresented => player.FramesPresented;
+
     /// <summary>
     /// DWM Total Frames Dropped (requires Player.Stats and Engine.Config.UIRefresh)
     /// Notes: For better count accuracy should avoid Alt+Tab and Minimize (resets per input or seek)
