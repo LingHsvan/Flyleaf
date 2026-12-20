@@ -19,13 +19,18 @@ public unsafe partial class Renderer
                     d3CacheEntry.Filters.Add(filter, range);
                 }
 
-            // Check NVidia Super Resolution availability
+            // Check NVidia Super Resolution & TrueHDR availability
             if (gpuAdapter.Vendor == GPUVendor.Nvidia)
             {
                 uint available = 0;
                 d3CacheEntry.SuperResNvidiaAvailable =
                     vc.VideoProcessorGetStreamExtension(vp, 0, GUID_SUPERRES_NVIDIA, sizeof(uint), (nint)(&available)).Success &&
                     available == 1;
+
+                uint trueHdrAvailable = 0;
+                d3CacheEntry.TrueHdrNvidiaAvailable =
+                    vc.VideoProcessorGetStreamExtension(vp, 0, NVIDIA_TRUE_HDR_INTERFACE_GUID, sizeof(uint), (nint)(&trueHdrAvailable)).Success &&
+                    trueHdrAvailable != 0;
             }
 
             d3CacheEntry.Failed = false;
@@ -33,6 +38,7 @@ public unsafe partial class Renderer
         }
 
         superResNvidiaAvailable = d3CacheEntry.SuperResNvidiaAvailable;
+        trueHdrNvidiaAvailable = d3CacheEntry.TrueHdrNvidiaAvailable;
 
         lock (ucfg.lockD3Filters)
             foreach (var filter in D3CacheEntry.AllFilters)
@@ -203,6 +209,7 @@ class D3CacheEntry
 
     public bool Failed  = true;
     public bool SuperResNvidiaAvailable;
+    public bool TrueHdrNvidiaAvailable;
 
     public static D3CacheEntry Get(long luid, out bool needsFillUnlock)
     {

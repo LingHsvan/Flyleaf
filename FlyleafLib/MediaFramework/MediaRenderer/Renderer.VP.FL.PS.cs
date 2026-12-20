@@ -71,7 +71,9 @@ color = float4(
 
     bool    UsesDisplayMapping => defines.Contains(dBT2020);
     bool    UsesNits           => isPQSpline || defines.Contains(dHLG);
-    bool    CanHDRDisplay      => VideoProcessor == VideoProcessors.Flyleaf && ucfg.AllowHDRSwapchain && displayHDREnabled && UsesNits;
+    bool    CanHDRDisplay      =>
+        (VideoProcessor == VideoProcessors.Flyleaf && ucfg.AllowHDRSwapchain && displayHDREnabled && UsesNits) ||
+        (VideoProcessor == VideoProcessors.D3D11 && ucfg.AllowHDRSwapchain && IsTrueHdrEligibleForInput());
 
     bool FLSwsConfig(AVFrame* frame)
     {
