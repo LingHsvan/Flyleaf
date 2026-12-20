@@ -13,6 +13,46 @@ unsafe partial class Player
     volatile bool stopScreamerVASDAudio;
     long startTicks, lastSpeedChangeTicks;
 
+    /// <summary>
+    /// Optional external audio master clock (e.g., WinRT Dolby Atmos or WASAPI Exclusive IEC 61937 passthrough).
+    /// When active, ScreamerVASD skips internal XAudio2 playback and synchronizes video frames against this clock.
+    /// </summary>
+    public IExternalAudioClock ExternalAudioClock { get; set; }
+
+    /// <summary>Whether an external audio backend currently owns playback synchronization.</summary>
+    public bool ExternalAudioActive => ExternalAudioClock is { IsActive: true };
+
+    /// <summary>
+    /// Computes elapsed ticks since <paramref name="startTicks"/> scaled by <paramref name="speed"/>.
+    /// Uses <paramref name="externalClock"/> when active; otherwise falls back to Stopwatch ticks.
+    /// </summary>
+    public static long ComputeElapsedTicks(
+        long swElapsedTicks,
+        double swFreqToTicks,
+        IExternalAudioClock externalClock,
+        long startTicks,
+        double speed)
+    {
+        double effSpeed = speed > 0 ? speed : 1.0;
+        if (externalClock is { IsActive: true })
+            return (long)((externalClock.GetPositionTicks() - startTicks) / effSpeed);
+
+        return (long)(swElapsedTicks * swFreqToTicks);
+    }
+
+    /// <summary>
+    /// Computes signed presentation distance in milliseconds between a video frame and the active master clock.
+    /// </summary>
+    public static int ComputeVideoDistanceMs(
+        long frameTimestampTicks,
+        long startTicks,
+        long elapsedTicks,
+        double speed)
+    {
+        double effSpeed = speed > 0 ? speed : 1.0;
+        return (int)((((frameTimestampTicks - startTicks) / effSpeed) - elapsedTicks) / 10_000);
+    }
+
     bool BufferVASD(SeekData dragSeek)
     {
         /* [Requires recoding]
@@ -20,7 +60,7 @@ unsafe partial class Player
          *  we currently use isOpened only (as two statuses)
          */
 
-        bool gotAudio       = !Audio.IsOpened || Config.Playback.MaxLatency != 0;
+        bool gotAudio       = !Audio.IsOpened || ExternalAudioActive || Config.Playback.MaxLatency != 0;
         bool gotVideo       = false;
         bool shouldStop     = false;
         bool showOneFrame   = true;
@@ -327,7 +367,10 @@ unsafe partial class Player
                 OnBufferingCompleted();
                 if (CanInfo) Log.Info($"[V] Started at {TicksToTimeMini(vFrame.Timestamp)}]" + (aFrame == null ? "" : $" [A: {TicksToTimeMini(aFrame.Timestamp)}]"));
                 sw.Restart();
-                StartScreamerVASDAudio();
+                if (ExternalAudioClock is { IsActive: true } extClockStart)
+                    extClockStart.IsDiscontinuous = false;
+                else
+                    StartScreamerVASDAudio();
             }
 
             if (status != Status.Playing)
@@ -354,8 +397,15 @@ unsafe partial class Player
             }
 
             // Valid for Present | -3 to 2 (5ms breath)
-            elapsedTicks = (long)(sw.ElapsedTicks * SWFREQ_TO_TICKS);
-            vDistanceMs  = (int) ((((vFrame.Timestamp - startTicks) / speed) - elapsedTicks) / 10000);
+            var extClock = ExternalAudioClock;
+            if (extClock is { IsActive: true, IsDiscontinuous: true })
+            {
+                extClock.IsDiscontinuous = false;
+                requiresBuffering = true;
+                continue;
+            }
+            elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, extClock, startTicks, speed);
+            vDistanceMs  = ComputeVideoDistanceMs(vFrame.Timestamp, startTicks, elapsedTicks, speed);
 
             // CPU Drops to avoid dropping in GPU and also losing sync
             if (vDistanceMs < -3)
@@ -381,11 +431,13 @@ unsafe partial class Player
                     if (vFrame == null)
                         break;
 
-                    if ((int) ((((vFrame.Timestamp - startTicks) / speed) - (long) (sw.ElapsedTicks * SWFREQ_TO_TICKS)) / 10_000) >= 0)
+                    long dropElapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, ExternalAudioClock, startTicks, speed);
+                    int dropDistMs = ComputeVideoDistanceMs(vFrame.Timestamp, startTicks, dropElapsedTicks, speed);
+                    if (dropDistMs >= 0)
                         break; // found
 
                     framesFailed++;
-                    if (CanDebug) Log.Debug($"[V] Frame Dropped ({(int) ((((vFrame.Timestamp - startTicks) / speed) - (long) (sw.ElapsedTicks * SWFREQ_TO_TICKS)) / 10_000)}:M)");
+                    if (CanDebug) Log.Debug($"[V] Frame Dropped ({dropDistMs}:M)");
                     vFrame = null;
                 } while (true);
 
