@@ -93,7 +93,7 @@ public unsafe partial class Renderer
         }
         """u8;
 
-    sealed class D3TrueHdrSurface : IDisposable
+    internal sealed class D3TrueHdrSurface : IDisposable
     {
         public uint Width { get; }
         public uint Height { get; }
@@ -143,6 +143,7 @@ public unsafe partial class Renderer
     }
 
     internal bool IsTrueHdrEligibleForInput() =>
+        ucfg.AllowHDRSwapchain &&
         ucfg.TrueHDR &&
         trueHdrNvidiaAvailable &&
         !trueHdrFaulted &&
@@ -231,7 +232,41 @@ public unsafe partial class Renderer
         catch { }
     }
 
-    bool EnsureTrueHdrResources(uint width, uint height)
+    bool SetTrueHdrOutputState(bool enabled)
+    {
+        if (vc == null || vp == null)
+            return false;
+
+        try
+        {
+            if (gpuAdapter?.Vendor == GPUVendor.Nvidia && trueHdrNvidiaAvailable)
+            {
+                var param = enabled ? TrueHdrEnabledParams : TrueHdrDisabledParams;
+                var hr = vc.VideoProcessorSetStreamExtension(
+                    vp, 0, NVIDIA_TRUE_HDR_INTERFACE_GUID, (uint)sizeof(TrueHdrNvidiaParams), (nint)(&param));
+                if (enabled && hr.Failure)
+                    return false;
+            }
+            else if (enabled)
+                return false;
+
+            using var vc1 = vc.QueryInterfaceOrNull<ID3D11VideoContext1>();
+            if (vc1 != null)
+                vc1.VideoProcessorSetOutputColorSpace1(vp, enabled ? ColorSpaceType.RgbFullG2084NoneP2020 : ColorSpaceType.RgbFullG22NoneP709);
+            else if (!enabled)
+                vc.VideoProcessorSetOutputColorSpace(vp, d3ColorOut);
+            else
+                return false;
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    bool EnsureTrueHdrResources(uint width, uint height, ref D3TrueHdrSurface surface)
     {
         if (width == 0 || height == 0 || device == null || vd == null || ve == null)
             return false;
@@ -254,23 +289,37 @@ public unsafe partial class Renderer
                 TextureAddressMode.Clamp,
                 TextureAddressMode.Clamp));
         }
-        if (trueHdrSurface == null || trueHdrSurface.Width != width || trueHdrSurface.Height != height)
+        if (surface == null || surface.Width != width || surface.Height != height)
         {
-            trueHdrSurface?.Dispose();
-            trueHdrSurface = null;
-            trueHdrSurface = new D3TrueHdrSurface(device, vd, ve, width, height);
+            surface?.Dispose();
+            surface = null;
+            surface = new D3TrueHdrSurface(device, vd, ve, width, height);
         }
         return true;
     }
 
     bool TryRenderTrueHdrBridge(ID3D11RenderTargetView dstRtv, uint width, uint height)
+        => TryRenderTrueHdrBridge(dstRtv, width, height, d3PaddingBlit, ref d3Padding, ref trueHdrSurface);
+
+    bool TryRenderTrueHdrBridge(
+        ID3D11RenderTargetView dstRtv,
+        uint width,
+        uint height,
+        D3PaddingBlit? padding,
+        ref D3PaddingSurface paddingCache,
+        ref D3TrueHdrSurface surface)
     {
         try
         {
-            if (!EnsureTrueHdrResources(width, height))
+            if (!EnsureTrueHdrResources(width, height, ref surface))
+            {
+                Log.Warn("[TrueHDR] Unable to allocate PQ10->scRGB bridge resources; falling back to SDR D3D11VP.");
+                trueHdrFaulted = true;
+                DisableTrueHdrD3();
                 return false;
+            }
 
-            D3Blt(trueHdrSurface.VPOV, trueHdrSurface.Texture, trueHdrSurface.RTV, d3PaddingBlit, ref d3Padding, throwOnError: true);
+            D3Blt(surface.VPOV, surface.Texture, surface.RTV, padding, ref paddingCache, throwOnError: true);
 
             context.OMSetRenderTargets(dstRtv);
             context.OMSetBlendState(null);
@@ -280,7 +329,7 @@ public unsafe partial class Renderer
             context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
             context.VSSetShader(trueHdrVS);
             context.PSSetShader(trueHdrPS);
-            context.PSSetShaderResource(0, trueHdrSurface.SRV);
+            context.PSSetShaderResource(0, surface.SRV);
             context.PSSetSampler(0, trueHdrSampler);
             context.Draw(3, 0);
             return true;

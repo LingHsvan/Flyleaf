@@ -543,7 +543,7 @@ public class Config : NotifyPropertyChanged
         public SwapChainFormat  SwapChainFormat         { get; set; } = SwapChainFormat.BGRA;
 
         /// <summary>Allows FP16 scRGB output for supported HDR content on a display with Windows HDR enabled.</summary>
-        public bool             AllowHDRSwapchain       { get => allowHDRSwapchain; set { if (Set(ref allowHDRSwapchain, value)) player?.Renderer?.VPRequest(VPRequestType.UpdateSwapChain); } }
+        public bool             AllowHDRSwapchain       { get => allowHDRSwapchain; set { if (Set(ref allowHDRSwapchain, value)) player?.Renderer?.VPSwitchCheck(VPRequestType.UpdateSwapChain); } }
         bool allowHDRSwapchain = true;
 
         /// <summary>Video presentation sync interval. Zero disables vertical synchronization.</summary>

@@ -29,6 +29,7 @@ public class SwapChain
     public ID3D11VideoProcessorOutputView
                                     VPOV            { get; internal set; }
     internal Renderer.D3PaddingSurface D3Padding;
+    internal Renderer.D3TrueHdrSurface TrueHdrSurface;
     public ID3D11Texture2D          BackBuffer => bb;
     ID3D11Texture2D bb;
     public ID3D11RenderTargetView   BackBufferRtv => bbRtv;
@@ -550,6 +551,8 @@ public class SwapChain
     {
         Renderer.UnsetRenderTargets();
         D3Padding.Dispose();
+        TrueHdrSurface?.Dispose();
+        TrueHdrSurface = null;
 
         if (bitmap2d != null)
         {
