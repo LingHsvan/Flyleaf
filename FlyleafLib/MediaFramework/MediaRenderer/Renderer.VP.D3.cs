@@ -217,6 +217,11 @@ public unsafe partial class Renderer
             vc.VideoProcessorSetOutputColorSpace(vp, d3ColorOut);
         }
 
+        if (IsTrueHdrEligibleForInput())
+            TryEnableTrueHdrD3();
+        else if (TrueHDR)
+            DisableTrueHdrD3();
+
         return true;
     }
 
@@ -1019,6 +1024,18 @@ public unsafe partial class Renderer
         vpsa[0].InputSurface= frame.VPIV;
         vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
 
+        if (TrueHDR && SwapChain.HDR && SwapChain.BackBuffer is { } trueHdrBackBuffer)
+        {
+            if (TryRenderTrueHdrBridge(SwapChain.BackBufferRtv, trueHdrBackBuffer.Description.Width, trueHdrBackBuffer.Description.Height))
+            {
+                if (context2d != null)
+                    ucfg.OnD2DDraw(this, context2d);
+
+                D3SubsRender(frame.Timestamp);
+                return;
+            }
+        }
+
         PostProcessSurface surface = null;
         if (postProcessor != null && SwapChain.BackBuffer is { } backBuffer)
             surface = GetPostProcessSurface(false, backBuffer.Description.Width, backBuffer.Description.Height);
@@ -1085,6 +1102,7 @@ public unsafe partial class Renderer
 
         FFmpegDispose();
 
+        DisposeTrueHdrD3();
         d3Padding.Dispose();
 
         lock (lockD3)

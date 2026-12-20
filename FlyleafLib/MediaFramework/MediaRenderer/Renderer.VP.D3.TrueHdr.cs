@@ -1,0 +1,310 @@
+using System.Runtime.InteropServices;
+
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+
+using ID3D11Device      = Vortice.Direct3D11.ID3D11Device;
+using ID3D11Texture2D   = Vortice.Direct3D11.ID3D11Texture2D;
+using ID3D11VideoDevice = Vortice.Direct3D11.ID3D11VideoDevice;
+
+namespace FlyleafLib.MediaFramework.MediaRenderer;
+
+public unsafe partial class Renderer
+{
+    /// <summary>NVIDIA RTX TrueHDR D3D11VP extension GUID (aligned with mpv/video/filter/vf_d3d11vpp.c).</summary>
+    static readonly Guid NVIDIA_TRUE_HDR_INTERFACE_GUID =
+        new(0xfdd62bb4, 0x620b, 0x4fd7, 0x9a, 0xb3, 0x1e, 0x59, 0xd0, 0xd5, 0x44, 0xb3);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TrueHdrNvidiaParams
+    {
+        public uint Version;
+        public uint Method;
+        public uint Enable; // bit 0 controls enable; upper 31 bits must remain 0
+    }
+
+    static readonly TrueHdrNvidiaParams TrueHdrEnabledParams  = new() { Version = 4, Method = 3, Enable = 1 };
+    static readonly TrueHdrNvidiaParams TrueHdrDisabledParams = new() { Version = 4, Method = 3, Enable = 0 };
+
+    bool trueHdrNvidiaAvailable;
+    bool trueHdrFaulted;
+
+    public bool TrueHDR { get; private set; }
+    public bool SupportsNvidiaTrueHDR =>
+        !Disposed && vp != null && GPUAdapter?.Vendor == GPUVendor.Nvidia && trueHdrNvidiaAvailable;
+
+    D3TrueHdrSurface            trueHdrSurface;
+    ID3D11VertexShader          trueHdrVS;
+    ID3D11PixelShader           trueHdrPS;
+    ID3D11SamplerState          trueHdrSampler;
+
+    // Self-contained full-screen triangle VS (SV_VertexID, zero vertex buffers / input layout)
+    static ReadOnlySpan<byte> TrueHdrVS => """
+        struct VSOut {
+            float4 pos : SV_POSITION;
+            float2 uv  : TEXCOORD0;
+        };
+        VSOut main(uint id : SV_VertexID) {
+            VSOut o;
+            o.uv  = float2((id << 1) & 2, id & 2);
+            o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+            return o;
+        }
+        """u8;
+
+    // PQ (ST 2084) BT.2020 -> linear nits -> BT.709 (ITU-R BT.2087) -> / 80.0 linear FP16 scRGB
+    static ReadOnlySpan<byte> TrueHdrPQToScRgbPS => """
+        Texture2D<float4> PqTex : register(t0);
+        SamplerState Samp : register(s0);
+
+        struct PSIn {
+            float4 pos : SV_POSITION;
+            float2 uv  : TEXCOORD0;
+        };
+
+        float3 PqEotfToNits(float3 pq) {
+            const float m1 = 2610.0 / 16384.0;
+            const float m2 = (2523.0 / 4096.0) * 128.0;
+            const float c1 = 3424.0 / 4096.0;
+            const float c2 = (2413.0 / 4096.0) * 32.0;
+            const float c3 = (2392.0 / 4096.0) * 32.0;
+
+            float3 p = pow(max(pq, 0.0), 1.0 / m2);
+            float3 num = max(p - c1, 0.0);
+            float3 den = max(c2 - c3 * p, 1e-6);
+            return pow(num / den, 1.0 / m1) * 10000.0;
+        }
+
+        float3 Bt2020ToBt709(float3 c) {
+            return float3(
+                 1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+                -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+                -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+            );
+        }
+
+        float4 main(PSIn input) : SV_TARGET {
+            float3 pq = PqTex.Sample(Samp, input.uv).rgb;
+            float3 nits2020 = PqEotfToNits(pq);
+            float3 nits709  = Bt2020ToBt709(nits2020);
+            return float4(nits709 / 80.0, 1.0);
+        }
+        """u8;
+
+    sealed class D3TrueHdrSurface : IDisposable
+    {
+        public uint Width { get; }
+        public uint Height { get; }
+        public ID3D11Texture2D Texture { get; }
+        public ID3D11VideoProcessorOutputView VPOV { get; }
+        public ID3D11RenderTargetView RTV { get; }
+        public ID3D11ShaderResourceView SRV { get; }
+
+        public D3TrueHdrSurface(ID3D11Device device, ID3D11VideoDevice vd, ID3D11VideoProcessorEnumerator ve, uint width, uint height)
+        {
+            Width = width;
+            Height = height;
+            try
+            {
+                Texture = device.CreateTexture2D(new Texture2DDescription
+                {
+                    Usage = ResourceUsage.Default,
+                    Format = Format.R10G10B10A2_UNorm,
+                    Width = width,
+                    Height = height,
+                    ArraySize = 1,
+                    MipLevels = 1,
+                    BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                    SampleDescription = new(1, 0),
+                });
+                RTV = device.CreateRenderTargetView(Texture);
+                SRV = device.CreateShaderResourceView(Texture);
+                VPOV = vd.CreateVideoProcessorOutputView(Texture, ve, new VideoProcessorOutputViewDescription
+                {
+                    ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
+                });
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            VPOV?.Dispose();
+            SRV?.Dispose();
+            RTV?.Dispose();
+            Texture?.Dispose();
+        }
+    }
+
+    internal bool IsTrueHdrEligibleForInput() =>
+        ucfg.TrueHDR &&
+        trueHdrNvidiaAvailable &&
+        !trueHdrFaulted &&
+        displayHDREnabled &&
+        scfg != null &&
+        scfg.HDRFormat == HDRFormat.None &&
+        !FLDoviSupported() &&
+        scfg.ColorSpace != ColorSpace.BT2020 &&
+        scfg.ColorType == ColorType.YUV;
+
+    internal void UpdateTrueHDR()
+    {
+        trueHdrFaulted = false;
+        VPSwitchCheck(VPRequestType.UpdateSwapChain | VPRequestType.ReConfigVP);
+    }
+
+    bool TryEnableTrueHdrD3()
+    {
+        if (vc == null || vp == null || gpuAdapter?.Vendor != GPUVendor.Nvidia || !trueHdrNvidiaAvailable || trueHdrFaulted)
+            return false;
+
+        try
+        {
+            var enable = TrueHdrEnabledParams;
+            var hr = vc.VideoProcessorSetStreamExtension(
+                vp, 0, NVIDIA_TRUE_HDR_INTERFACE_GUID, (uint)sizeof(TrueHdrNvidiaParams), (nint)(&enable));
+            if (hr.Failure)
+            {
+                Log.Warn($"[TrueHDR] VideoProcessorSetStreamExtension failed (0x{hr.Code:X8}); falling back to SDR D3D11VP.");
+                trueHdrFaulted = true;
+                DisableTrueHdrD3();
+                return false;
+            }
+
+            using var vc1 = vc.QueryInterfaceOrNull<ID3D11VideoContext1>();
+            if (vc1 == null)
+            {
+                Log.Warn("[TrueHDR] ID3D11VideoContext1 unavailable; falling back to SDR D3D11VP.");
+                trueHdrFaulted = true;
+                DisableTrueHdrD3();
+                return false;
+            }
+
+            vc1.VideoProcessorSetOutputColorSpace1(vp, ColorSpaceType.RgbFullG2084NoneP2020);
+            if (!TrueHDR)
+            {
+                TrueHDR = true;
+                RaiseUI(nameof(TrueHDR));
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[TrueHDR] Enable failed ({ex.Message}); falling back to SDR D3D11VP.");
+            trueHdrFaulted = true;
+            DisableTrueHdrD3();
+            return false;
+        }
+    }
+
+    void DisableTrueHdrD3()
+    {
+        if (TrueHDR)
+        {
+            TrueHDR = false;
+            RaiseUI(nameof(TrueHDR));
+        }
+
+        try
+        {
+            if (vc != null && vp != null && gpuAdapter?.Vendor == GPUVendor.Nvidia && trueHdrNvidiaAvailable)
+            {
+                var disable = TrueHdrDisabledParams;
+                vc.VideoProcessorSetStreamExtension(
+                    vp, 0, NVIDIA_TRUE_HDR_INTERFACE_GUID, (uint)sizeof(TrueHdrNvidiaParams), (nint)(&disable));
+            }
+            using var vc1 = vc?.QueryInterfaceOrNull<ID3D11VideoContext1>();
+            if (vc1 != null && vp != null)
+                vc1.VideoProcessorSetOutputColorSpace1(vp, ColorSpaceType.RgbFullG22NoneP709);
+            else if (vc != null && vp != null)
+                vc.VideoProcessorSetOutputColorSpace(vp, d3ColorOut);
+        }
+        catch { }
+    }
+
+    bool EnsureTrueHdrResources(uint width, uint height)
+    {
+        if (width == 0 || height == 0 || device == null || vd == null || ve == null)
+            return false;
+
+        if (trueHdrVS == null)
+        {
+            using var vsBlob = ShaderCompiler.Compile(TrueHdrVS, isPS: false);
+            trueHdrVS = device.CreateVertexShader(vsBlob);
+        }
+        if (trueHdrPS == null)
+        {
+            using var psBlob = ShaderCompiler.Compile(TrueHdrPQToScRgbPS, isPS: true);
+            trueHdrPS = device.CreatePixelShader(psBlob);
+        }
+        if (trueHdrSampler == null)
+        {
+            trueHdrSampler = device.CreateSamplerState(new SamplerDescription(
+                Filter.MinMagMipLinear,
+                TextureAddressMode.Clamp,
+                TextureAddressMode.Clamp,
+                TextureAddressMode.Clamp));
+        }
+        if (trueHdrSurface == null || trueHdrSurface.Width != width || trueHdrSurface.Height != height)
+        {
+            trueHdrSurface?.Dispose();
+            trueHdrSurface = null;
+            trueHdrSurface = new D3TrueHdrSurface(device, vd, ve, width, height);
+        }
+        return true;
+    }
+
+    bool TryRenderTrueHdrBridge(ID3D11RenderTargetView dstRtv, uint width, uint height)
+    {
+        try
+        {
+            if (!EnsureTrueHdrResources(width, height))
+                return false;
+
+            D3Blt(trueHdrSurface.VPOV, trueHdrSurface.Texture, trueHdrSurface.RTV, d3PaddingBlit, ref d3Padding);
+
+            context.OMSetRenderTargets(dstRtv);
+            context.RSSetViewport(0, 0, width, height);
+            context.IASetInputLayout(null);
+            context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+            context.VSSetShader(trueHdrVS);
+            context.PSSetShader(trueHdrPS);
+            context.PSSetShaderResource(0, trueHdrSurface.SRV);
+            context.PSSetSampler(0, trueHdrSampler);
+            context.Draw(3, 0);
+
+            // Unbind SRV immediately so the next frame's VideoProcessorBlt can write safely
+            context.PSSetShaderResource(0, null);
+            context.OMSetRenderTargets(dstRtv);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[TrueHDR] PQ10->scRGB bridge failed ({ex.Message}); falling back to SDR D3D11VP.");
+            try { context.PSSetShaderResource(0, null); } catch { }
+            trueHdrFaulted = true;
+            DisableTrueHdrD3();
+            return false;
+        }
+    }
+
+    void DisposeTrueHdrD3()
+    {
+        if (TrueHDR)
+        {
+            TrueHDR = false;
+            RaiseUI(nameof(TrueHDR));
+        }
+        trueHdrFaulted = false;
+        trueHdrSurface?.Dispose(); trueHdrSurface = null;
+        trueHdrSampler?.Dispose(); trueHdrSampler = null;
+        trueHdrPS?.Dispose();      trueHdrPS = null;
+        trueHdrVS?.Dispose();      trueHdrVS = null;
+    }
+}

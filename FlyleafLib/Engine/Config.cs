@@ -608,6 +608,10 @@ public class Config : NotifyPropertyChanged
         public bool             SuperResolution             { get => _SuperResolution;  set { if (Set(ref _SuperResolution, value)) player?.Renderer?.UpdateSuperResolution(); } }
         internal bool _SuperResolution;
 
+        /// <summary>Requests NVIDIA RTX TrueHDR (SDR to HDR) on the D3D11 video processor when displaying on an HDR monitor.</summary>
+        public bool             TrueHDR                     { get => _TrueHDR;          set { if (Set(ref _TrueHDR, value)) player?.Renderer?.UpdateTrueHDR(); } }
+        internal bool _TrueHDR;
+
         /// <summary>Allows Super Resolution for supported inputs above 8 bits per component. Experimental.</summary>
         public bool SuperResolutionAllowHigherBitDepths
         {

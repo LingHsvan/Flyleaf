@@ -185,8 +185,8 @@ public unsafe partial class Renderer
         bool requiresFL =
             // Alpha | Split Frame Alpha | HV Flip | BT.2020/HDR
             FLDoviSupported() || scfg.ColorSpace == ColorSpace.BT2020 || scfg.iccData != null || userHFlip || userVFlip || SplitFrameAlphaPosition != SplitFrameAlphaPosition.None || scfg.PixelFormatDesc->flags.HasFlag(PixFmtFlags.Alpha) ||
-            // SW w/o Deinterlace | Super Resolution
-            (!VideoDecoder.HWAccelerated && fieldType == VideoFrameFormat.Progressive && !IsSuperResolutionRequestedForInput());
+            // SW w/o Deinterlace | Super Resolution | TrueHDR
+            (!VideoDecoder.HWAccelerated && fieldType == VideoFrameFormat.Progressive && !IsSuperResolutionRequestedForInput() && !IsTrueHdrEligibleForInput());
 
         // Auto can select Flyleaf before probing any D3D11 resources.
         if (preferred != VideoProcessors.D3D11 && supportsFlyleaf && requiresFL)
