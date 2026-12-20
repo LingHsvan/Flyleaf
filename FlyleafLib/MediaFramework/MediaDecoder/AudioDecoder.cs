@@ -114,6 +114,7 @@ public unsafe partial class AudioDecoder : DecoderBase
     
     protected override void DisposeInternal()
     {
+        CancelRawBackpressureWait();
         recordingMaxFrames = -1;
         DisposeFrames();
         DisposeFilters();
@@ -125,12 +126,36 @@ public unsafe partial class AudioDecoder : DecoderBase
     /// <summary>Optional callback invoked before FFmpeg decodes each audio packet. Returning true bypasses software decoding.</summary>
     public RawAudioPacketTap RawPacketTap { get; set; }
 
+    /// <summary>Optional backpressure wait callback invoked before acquiring lockCodecCtx when RawPacketTap is set.</summary>
+    public Func<CancellationToken, bool> RawPacketBackpressureWait { get; set; }
+
     /// <summary>Raised when the audio decoder flushes queued packets (e.g., on seek).</summary>
     public event Action RawPacketFlushed;
+
+    readonly object lockRawBackpressure = new();
+    CancellationTokenSource rawBackpressureCts;
+
+    void CancelRawBackpressureWait()
+    {
+        CancellationTokenSource cts;
+        lock (lockRawBackpressure)
+            cts = rawBackpressureCts;
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    protected override void OnStatusChanged(Status status)
+    {
+        if (status != Status.Running && status != Status.QueueFull)
+            CancelRawBackpressureWait();
+    }
 
     public void DisposeFrames() => Frames = new();
     public void Flush()
     {
+        CancelRawBackpressureWait();
         lock (lockActions)
             lock (lockCodecCtx)
             {
@@ -179,6 +204,59 @@ public unsafe partial class AudioDecoder : DecoderBase
                         break;
 
                     Status = Status.Running;
+                }
+            }
+
+            if (RawPacketTap != null && RawPacketBackpressureWait is { } waitBackpressure)
+            {
+                bool shouldWait = false;
+                lock (lockStatus)
+                {
+                    if (Status == Status.Running)
+                    {
+                        Status = Status.QueueFull;
+                        shouldWait = true;
+                    }
+                }
+
+                if (shouldWait)
+                {
+                    bool ready = false;
+                    bool cancelled = false;
+                    using var waitCts = new CancellationTokenSource();
+                    lock (lockRawBackpressure)
+                        rawBackpressureCts = waitCts;
+                    try
+                    {
+                        if (Status == Status.QueueFull)
+                            ready = waitBackpressure(waitCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancelled = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (CanDebug) Log.Debug($"RawPacketBackpressureWait exception: {ex.Message}");
+                    }
+                    finally
+                    {
+                        cancelled |= waitCts.IsCancellationRequested;
+                        lock (lockRawBackpressure)
+                            if (ReferenceEquals(rawBackpressureCts, waitCts))
+                                rawBackpressureCts = null;
+                    }
+
+                    lock (lockStatus)
+                    {
+                        if (Status != Status.QueueFull)
+                            break;
+
+                        Status = Status.Running;
+                    }
+
+                    if (!ready && cancelled)
+                        continue;
                 }
             }
 

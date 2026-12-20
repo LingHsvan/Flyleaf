@@ -69,6 +69,7 @@ unsafe partial class Player
         Renderer.RenderRequest(vFrame);
         UpdateCurTime(vFrame.Timestamp);
         showFrameCount++;
+        Interlocked.Increment(ref framesPresented);
 
         // Required for buffering on paused
         if (decoder.RequiresResync && !IsPlaying && seeks.IsEmpty)

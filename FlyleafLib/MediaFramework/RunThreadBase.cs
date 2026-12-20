@@ -10,6 +10,7 @@ public abstract class RunThreadBase : NotifyPropertyChanged
         get => _Status;
         set
         {
+            bool changed;
             lock (lockStatus)
             {
                 bool terminal = value is Status.Stopping or Status.Stopped or Status.Ended;
@@ -21,6 +22,7 @@ public abstract class RunThreadBase : NotifyPropertyChanged
                     Log.Trace($"{_Status} -> {value}");
 
                 _Status = value;
+                changed = previous != value;
 
                 // Caller-side decode can reach EOF while the worker is parked.
                 if (terminal && workerState != WorkerState.Exited)
@@ -33,8 +35,12 @@ public abstract class RunThreadBase : NotifyPropertyChanged
                 if (previous is Status.Pausing or Status.Draining)
                     Monitor.PulseAll(lockStatus);
             }
+
+            if (changed)
+                OnStatusChanged(value);
         }
     }
+    protected virtual void OnStatusChanged(Status status) { }
     public bool                 IsRunning       {
         get
         {

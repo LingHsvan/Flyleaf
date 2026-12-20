@@ -71,6 +71,13 @@ unsafe partial class Player
         return (int)((((frameTimestampTicks - startTicks) / effSpeed) - elapsedTicks) / 10_000);
     }
 
+    /// <summary>
+    /// Returns true when lagging video should re-enter BufferVASD instead of dropping frames to catch up.
+    /// When an external audio master clock is active, never bounce into BufferVASD (which does not seek forward).
+    /// </summary>
+    public static bool ShouldRebufferOnLateVideo(int vDistanceMs, bool isExternalClockActive)
+        => vDistanceMs < -50 && !isExternalClockActive;
+
     bool BufferVASD(SeekData dragSeek)
     {
         /* [Requires recoding]
@@ -450,7 +457,7 @@ unsafe partial class Player
                 secondField = false;
                 framesFailed++;
 
-                if (vDistanceMs < -50 && !(isExternalNow && vDistanceMs > -2_000))// || GetBufferedDuration() < Config.Playback.MinBufferDuration / 2)
+                if (ShouldRebufferOnLateVideo(vDistanceMs, isExternalNow))// || GetBufferedDuration() < Config.Playback.MinBufferDuration / 2)
                 {
                     requiresBuffering = true;
                     continue;
@@ -459,7 +466,10 @@ unsafe partial class Player
                 dequeueRetries = MAX_DEQUEUE_RETRIES;
                 do
                 {
-                    while (!isVideoSwitch && !vFrames.TryDequeue(out vFrame) && dequeueRetries-- > 0)
+                    if (status != Status.Playing || !seeks.IsEmpty)
+                        break;
+
+                    while (!isVideoSwitch && status == Status.Playing && seeks.IsEmpty && !vFrames.TryDequeue(out vFrame) && dequeueRetries-- > 0)
                         Thread.Sleep(1);
 
                     if (vFrame == null)
@@ -513,6 +523,7 @@ unsafe partial class Player
                         {
                             if (CanTrace) Log.Trace($"[V] Refreshing {TicksToTime(vFrame.Timestamp)}{(secondField ? " | SF" : "")}");
                             framesDisplayed++;
+                            Interlocked.Increment(ref framesPresented);
                             refreshed = true;
                         }
                         // Sleep 10ms and recalculate distance
@@ -534,6 +545,7 @@ unsafe partial class Player
                 if (Renderer.PresentPlay())
                 {
                     framesDisplayed++;
+                    Interlocked.Increment(ref framesPresented);
                     UpdateCurTime(vFrame.Timestamp, false);
                 }
                 else
@@ -899,9 +911,12 @@ unsafe partial class Player
     }
 
     #region Frame Statistics
+    long framesPresented;
+    internal long FramesPresented => Interlocked.Read(ref framesPresented);
     uint showFrameCount, framesFailed, framesDisplayed, framesDisplayedDwm, framesDisplayedDwmStart, framesDisplayedDwmEnd;
     internal void ResetFrameStats()
     {
+        Interlocked.Exchange(ref framesPresented, 0);
         if (Stats)
         {
             /*Video.fpsCurrent = */showFrameCount = framesFailed = framesDisplayed = framesDisplayedDwm = framesDisplayedDwmEnd = 0;
