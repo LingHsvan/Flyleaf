@@ -19,6 +19,77 @@ unsafe partial class Player
     /// </summary>
     public IExternalAudioClock ExternalAudioClock { get; set; }
 
+    /// <summary>
+    /// Optional callback invoked when video PTS and an active external audio clock diverge beyond
+    /// <see cref="ExternalClockResyncGuard.DesyncThresholdMs"/>. Returns true if the host initiated resync.
+    /// </summary>
+    public Func<long, bool> ExternalClockResyncHandler { get; set; }
+
+    /// <summary>Action returned by <see cref="ExternalClockResyncGuard"/>.</summary>
+    public enum ExternalClockResyncAction
+    {
+        None,
+        RequestResync,
+        WaitForResync,
+    }
+
+    /// <summary>
+    /// Rate-limited, retry-bounded resync guard preventing ScreamerVASD from stalling frame presentation
+    /// or dropping seconds of decoded video when an external audio clock diverges from video PTS.
+    /// </summary>
+    public struct ExternalClockResyncGuard
+    {
+        public const int DesyncThresholdMs = 2_500;
+        public const int ConvergedThresholdMs = 500;
+        public const long CooldownTicks = 1_500L * 10_000;
+        public const int MaxAttempts = 3;
+
+        private int _attempts;
+        private long _lastAttemptTicks;
+        private bool _hasAttempt;
+
+        public readonly int Attempts => _attempts;
+
+        public void Reset()
+        {
+            _attempts = 0;
+            _lastAttemptTicks = 0;
+            _hasAttempt = false;
+        }
+
+        public ExternalClockResyncAction Evaluate(int vDistanceMs, long nowTicks, bool handlerAvailable)
+        {
+            int absMs = vDistanceMs == int.MinValue ? int.MaxValue : Math.Abs(vDistanceMs);
+            if (absMs <= ConvergedThresholdMs)
+            {
+                Reset();
+                return ExternalClockResyncAction.None;
+            }
+
+            if (!handlerAvailable || absMs <= DesyncThresholdMs)
+                return ExternalClockResyncAction.None;
+
+            if (_hasAttempt && nowTicks - _lastAttemptTicks < CooldownTicks)
+                return ExternalClockResyncAction.WaitForResync;
+
+            if (_attempts >= MaxAttempts)
+                return ExternalClockResyncAction.None;
+
+            _attempts++;
+            _lastAttemptTicks = nowTicks;
+            _hasAttempt = true;
+            return ExternalClockResyncAction.RequestResync;
+        }
+
+        public void DeferPendingAttempt(long nowTicks)
+        {
+            if (_attempts > 0)
+                _attempts--;
+            _hasAttempt = true;
+            _lastAttemptTicks = nowTicks;
+        }
+    }
+
     /// <summary>Whether an external audio backend currently owns playback synchronization.</summary>
     public bool ExternalAudioActive => ExternalAudioClock is { IsActive: true };
 
@@ -284,6 +355,7 @@ unsafe partial class Player
         long elapsedTicks;
         bool refreshed = false;
         bool wasExternalAudio = false;
+        ExternalClockResyncGuard resyncGuard = default;
         SeekData seekData;
         List<SubtitlesFrame> textCues = [];
 
@@ -398,11 +470,9 @@ unsafe partial class Player
 
                 if (ExternalAudioClock is { IsActive: true } extClockStart)
                 {
-                    long extPos = extClockStart.GetPositionTicks();
-                    startTicks = extPos >= 0 ? extPos : vFrame.Timestamp;
-                    extClockStart.IsDiscontinuous = false;
                     wasExternalAudio = true;
-                    UpdateCurTime(startTicks, true);
+                    // 先暴露真实视频首帧 PTS 给 OnBufferingCompleted，以便外置后端按实际视频落点对齐
+                    UpdateCurTime(vFrame.Timestamp, true);
                 }
                 else
                 {
@@ -410,6 +480,28 @@ unsafe partial class Player
                     wasExternalAudio = false;
                 }
                 OnBufferingCompleted();
+                if (wasExternalAudio)
+                {
+                    if (ExternalAudioClock is { IsActive: true } extClockPost)
+                    {
+                        long extPos = extClockPost.GetPositionTicks();
+                        startTicks = extPos >= 0 ? extPos : vFrame.Timestamp;
+                        extClockPost.IsDiscontinuous = false;
+                        UpdateCurTime(
+                            Math.Abs(vFrame.Timestamp - startTicks) > 500L * 10_000
+                                ? vFrame.Timestamp
+                                : startTicks,
+                            true);
+                    }
+                    else
+                    {
+                        startTicks = vFrame.Timestamp;
+                        wasExternalAudio = false;
+                        requiresBuffering = true;
+                        continue;
+                    }
+                }
+                resyncGuard.Reset();
                 if (CanInfo) Log.Info($"[V] Started at {TicksToTimeMini(vFrame.Timestamp)}]" + (aFrame == null ? "" : $" [A: {TicksToTimeMini(aFrame.Timestamp)}]"));
                 sw.Restart();
                 if (!wasExternalAudio)
@@ -454,6 +546,31 @@ unsafe partial class Player
             }
             elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, extClock, startTicks, speed);
             vDistanceMs  = ComputeVideoDistanceMs(vFrame.Timestamp, startTicks, elapsedTicks, speed);
+
+            if (isExternalNow)
+            {
+                var resyncHandler = ExternalClockResyncHandler;
+                long nowMonoTicks = Environment.TickCount64 * TimeSpan.TicksPerMillisecond;
+                var resyncAction = resyncGuard.Evaluate(vDistanceMs, nowMonoTicks, resyncHandler != null);
+                if (resyncAction == ExternalClockResyncAction.RequestResync)
+                {
+                    bool accepted = false;
+                    try { accepted = resyncHandler(vFrame.Timestamp); } catch { }
+                    if (accepted)
+                    {
+                        if (CanWarn)
+                            Log.Warn($"[V] External clock desync ({vDistanceMs}ms), requesting resync ({resyncGuard.Attempts}/{ExternalClockResyncGuard.MaxAttempts}) to {TicksToTimeMini(vFrame.Timestamp)}");
+                        Thread.Sleep(10);
+                        continue;
+                    }
+                    resyncGuard.DeferPendingAttempt(nowMonoTicks);
+                }
+                else if (resyncAction == ExternalClockResyncAction.WaitForResync)
+                {
+                    Thread.Sleep(10);
+                    continue;
+                }
+            }
 
             // CPU Drops to avoid dropping in GPU and also losing sync
             if (vDistanceMs < -3)
