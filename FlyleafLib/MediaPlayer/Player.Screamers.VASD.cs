@@ -90,6 +90,53 @@ unsafe partial class Player
         }
     }
 
+    /// <summary>Action returned by <see cref="AudioGapRebufferGuard"/>.</summary>
+    public enum AudioGapAction
+    {
+        None,
+        RebufferWithResync,
+        SuppressAudio,
+    }
+
+    /// <summary>
+    /// Rate-limited, retry-bounded guard preventing ScreamerVASDAudio large timestamp gaps
+    /// from forcing ScreamerVASD into an infinite requiresBuffering loop (silent fast-forward).
+    /// </summary>
+    public struct AudioGapRebufferGuard
+    {
+        public const int MaxResyncAttempts = 2;
+        public const long CooldownTicks = 1_500L * 10_000;
+
+        private int _attempts;
+        private long _lastAttemptTicks;
+        private bool _hasAttempt;
+
+        public readonly int Attempts => _attempts;
+
+        public void Reset()
+        {
+            _attempts = 0;
+            _lastAttemptTicks = 0;
+            _hasAttempt = false;
+        }
+
+        public AudioGapAction EvaluateLargeGap(long nowTicks)
+        {
+            if (_hasAttempt && nowTicks - _lastAttemptTicks < CooldownTicks)
+                return AudioGapAction.SuppressAudio;
+
+            if (_attempts >= MaxResyncAttempts)
+                return AudioGapAction.SuppressAudio;
+
+            _attempts++;
+            _lastAttemptTicks = nowTicks;
+            _hasAttempt = true;
+            return AudioGapAction.RebufferWithResync;
+        }
+    }
+
+    AudioGapRebufferGuard audioGapGuard;
+
     /// <summary>Whether an external audio backend currently owns playback synchronization.</summary>
     public bool ExternalAudioActive => ExternalAudioClock is { IsActive: true };
 
@@ -150,6 +197,28 @@ unsafe partial class Player
         => vDistanceMs < -50 && !isExternalClockActive;
 
     /// <summary>
+    /// Avoids immediately re-entering BufferVASD on minor late frames right after buffering completed,
+    /// preventing rapid rebuffer/fast-forward loops while still recovering from catastrophic stalls.
+    /// </summary>
+    public static bool ShouldRebufferOnLateVideoAfterBuffer(int vDistanceMs, bool isExternalClockActive, long msSinceLastBufferCompleted)
+    {
+        if (isExternalClockActive)
+            return false;
+
+        if (msSinceLastBufferCompleted >= 0 && msSinceLastBufferCompleted < 500 && vDistanceMs > -2_000)
+            return false;
+
+        return ShouldRebufferOnLateVideo(vDistanceMs, false);
+    }
+
+    /// <summary>
+    /// Returns true when switching between native XAudio2 and an external audio clock requires a full rebuffer.
+    /// When a video frame is already ready, transition the master clock seamlessly in place without rebuffering.
+    /// </summary>
+    public static bool ShouldRebufferOnClockTransition(bool hasVideoFrame)
+        => !hasVideoFrame;
+
+    /// <summary>
     /// Returns true when video leading the clock beyond 2 seconds should re-enter BufferVASD.
     /// When an external audio master clock is active, keep waiting so the external clock can catch up naturally.
     /// </summary>
@@ -163,10 +232,11 @@ unsafe partial class Player
          *  we currently use isOpened only (as two statuses)
          */
 
-        bool gotAudio       = !Audio.IsOpened || ExternalAudioActive || Config.Playback.MaxLatency != 0;
+        bool gotAudio       = !Audio.IsOpened || !Audio.Enabled || ExternalAudioActive || Config.Playback.MaxLatency != 0;
         bool gotVideo       = false;
         bool shouldStop     = false;
         bool showOneFrame   = true;
+        bool audioResyncTried = false;
         int  audioRetries   = 4;
         int  loops          = 0;
 
@@ -241,42 +311,68 @@ unsafe partial class Player
             if (!gotVideo && !showOneFrame && vFrames.TryDequeue(out vFrame))
                 gotVideo = true;
 
+            if (!gotAudio && (!Audio.isOpened || !Audio.Enabled || ExternalAudioActive))
+                gotAudio = true;
+
             if (!gotAudio && aFrame == null && !AudioDecoder.Frames.IsEmpty)
                 AudioDecoder.Frames.TryDequeue(out aFrame);
 
             if (gotVideo)
             {
                 if (decoder.RequiresResync)
+                {
                     decoder.Resync(vFrame.Timestamp);
+                    audioResyncTried = true;
+                }
 
                 if (!gotAudio && aFrame != null && Audio.isOpened) // Could be closed from invalid sample rate
                 {   // TODO: Peek last frame and even packets (during Ads we might get a lot of early/late invalida packets)
                     long aDeviceDelay = Audio.GetDeviceDelay();
+                    const long LARGE_AUDIO_ALIGN_TICKS = 5_000L * 10_000;
+                    long audioDelta = aFrame.Timestamp - aDeviceDelay - vFrame.Timestamp;
 
-                    for (int i = 0; i < Math.Min(20, AudioDecoder.Frames.Count); i++)
+                    if (vFrame.Timestamp <= duration && Math.Abs(audioDelta) > LARGE_AUDIO_ALIGN_TICKS)
                     {
-                        if (aFrame == null
-                            || aFrame.Timestamp - aDeviceDelay > vFrame.Timestamp
-                            || vFrame.Timestamp > duration)
+                        AudioDecoder.Frames.Clear();
+                        aFrame = null;
+                        if (!audioResyncTried && !AudioDecoder.OnVideoDemuxer)
                         {
-                            gotAudio = true;
-                            break;
+                            if (CanWarn) Log.Warn($"[A] Buffer align gap ({TicksToTimeMini(audioDelta)}), resyncing audio to {TicksToTimeMini(vFrame.Timestamp)}");
+                            decoder.Resync(vFrame.Timestamp);
+                            audioResyncTried = true;
+                            continue;
                         }
 
-                        if (CanTrace) Log.Trace($"Drop aFrame {TicksToTimeMini(aFrame.Timestamp)}");
-                        AudioDecoder.Frames.TryDequeue(out aFrame);
+                        if (CanWarn) Log.Warn($"[A] Buffer align gap persists ({TicksToTimeMini(audioDelta)}), proceeding without blocking video");
+                        gotAudio = true;
                     }
-
-                    // Avoid infinite loop in case of all audio timestamps wrong
-                    if (!gotAudio)
+                    else
                     {
-                        audioRetries--;
-
-                        if (audioRetries < 1)
+                        for (int i = 0; i < Math.Min(20, AudioDecoder.Frames.Count); i++)
                         {
-                            gotAudio = true;
-                            aFrame = null;
-                            Log.Warn($"Audio Exhausted 1");
+                            if (aFrame == null
+                                || aFrame.Timestamp - aDeviceDelay > vFrame.Timestamp
+                                || vFrame.Timestamp > duration)
+                            {
+                                gotAudio = true;
+                                break;
+                            }
+
+                            if (CanTrace) Log.Trace($"Drop aFrame {TicksToTimeMini(aFrame.Timestamp)}");
+                            AudioDecoder.Frames.TryDequeue(out aFrame);
+                        }
+
+                        // Avoid infinite loop in case of all audio timestamps wrong
+                        if (!gotAudio)
+                        {
+                            audioRetries--;
+
+                            if (audioRetries < 1)
+                            {
+                                gotAudio = true;
+                                aFrame = null;
+                                Log.Warn($"Audio Exhausted 1");
+                            }
                         }
                     }
                 }
@@ -355,7 +451,9 @@ unsafe partial class Player
         long elapsedTicks;
         bool refreshed = false;
         bool wasExternalAudio = false;
+        long lastBufferCompletedMonoMs = -1;
         ExternalClockResyncGuard resyncGuard = default;
+        audioGapGuard.Reset();
         SeekData seekData;
         List<SubtitlesFrame> textCues = [];
 
@@ -388,6 +486,7 @@ unsafe partial class Player
                     {
                         decoder.PauseDecoders(); // Avoid packets between seek and frame retrieval.
                         StopScreamerVASDAudio();
+                        audioGapGuard.Reset();
                         seekResult = ExecuteSeek(seekData, token =>
                         {
                             int result = decoder.Seek(seekData.accurate ? Math.Max(0, seekData.ms - 3000) : seekData.ms,
@@ -504,7 +603,8 @@ unsafe partial class Player
                 resyncGuard.Reset();
                 if (CanInfo) Log.Info($"[V] Started at {TicksToTimeMini(vFrame.Timestamp)}]" + (aFrame == null ? "" : $" [A: {TicksToTimeMini(aFrame.Timestamp)}]"));
                 sw.Restart();
-                if (!wasExternalAudio)
+                lastBufferCompletedMonoMs = Environment.TickCount64;
+                if (!wasExternalAudio && Audio.isOpened && Audio.Enabled && !ExternalAudioActive)
                     StartScreamerVASDAudio();
             }
 
@@ -536,8 +636,14 @@ unsafe partial class Player
             bool isExternalNow = extClock is { IsActive: true };
             if (isExternalNow != wasExternalAudio)
             {
-                requiresBuffering = true;
-                continue;
+                if (ShouldRebufferOnClockTransition(vFrame != null))
+                {
+                    requiresBuffering = true;
+                    continue;
+                }
+
+                TransitionMasterClockInPlace(extClock, isExternalNow, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard);
+                lastBufferCompletedMonoMs = Environment.TickCount64;
             }
             if (TryReanchorExternalClock(extClock, vFrame.Timestamp, ref startTicks))
             {
@@ -581,7 +687,10 @@ unsafe partial class Player
                 secondField = false;
                 framesFailed++;
 
-                if (ShouldRebufferOnLateVideo(vDistanceMs, isExternalNow))// || GetBufferedDuration() < Config.Playback.MinBufferDuration / 2)
+                long msSinceBuffer = lastBufferCompletedMonoMs >= 0
+                    ? Environment.TickCount64 - lastBufferCompletedMonoMs
+                    : -1;
+                if (ShouldRebufferOnLateVideoAfterBuffer(vDistanceMs, isExternalNow, msSinceBuffer))// || GetBufferedDuration() < Config.Playback.MinBufferDuration / 2)
                 {
                     requiresBuffering = true;
                     continue;
@@ -630,8 +739,23 @@ unsafe partial class Player
 
                 if (extClockChanged)
                 {
-                    vFrame = null;
-                    requiresBuffering = true;
+                    var latestExtClock = ExternalAudioClock;
+                    bool latestIsExternal = latestExtClock is { IsActive: true };
+                    if (vFrame != null)
+                    {
+                        TransitionMasterClockInPlace(latestExtClock, latestIsExternal, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard);
+                        lastBufferCompletedMonoMs = Environment.TickCount64;
+                        if (!Renderer.RenderPlay(vFrame, secondField))
+                        {
+                            framesFailed++;
+                            vFrame = null;
+                            requiresBuffering = true;
+                        }
+                    }
+                    else
+                    {
+                        requiresBuffering = true;
+                    }
                     continue;
                 }
 
@@ -893,6 +1017,9 @@ unsafe partial class Player
 
         while (!stopScreamerVASDAudio)
         {
+            if (ExternalAudioActive || !Audio.isOpened || !Audio.Enabled)
+                break;
+
             if (aFrame == null)
                 AudioDecoder.Frames.TryDequeue(out aFrame);
 
@@ -901,6 +1028,12 @@ unsafe partial class Player
                 if (decoderHasEnded)
                     break;
 
+                Thread.Sleep(10);
+                continue;
+            }
+
+            if (AudioDecoder.SampleBytes <= 0)
+            {
                 Thread.Sleep(10);
                 continue;
             }
@@ -931,26 +1064,28 @@ unsafe partial class Player
                 elapsedTicks= (long)(sw.ElapsedTicks * SWFREQ_TO_TICKS);
                 waitTicks   = (long)((aFrame.Timestamp - startTicks) / speed) - (elapsedTicks + delayTicks); // TODO: crash on AllocateCircularBuffer
 
-                // TBR: Large Gap should be handled different (e.g. disable audio or try to re-seek) to avoid Infinite loops
-                if (waitTicks > LARGE_GAP_LATE) // Too Late
+                // Guard large A/V gaps with bounded resync retries so broken audio timestamps never loop requiresBuffering forever.
+                if (waitTicks > LARGE_GAP_LATE || waitTicks < LARGE_GAP_EARLY)
                 {
-                    Log.Warn($"[A] Too Late Frame ({TicksToTimeMini(waitTicks)})");
+                    if (ExternalAudioActive || stopScreamerVASDAudio)
+                        break;
 
                     AudioDecoder.Frames.Clear();
                     aFrame = null;
-                    requiresBuffering = true;
+                    long nowMonoTicks = Environment.TickCount64 * TimeSpan.TicksPerMillisecond;
+                    var gapAction = audioGapGuard.EvaluateLargeGap(nowMonoTicks);
+                    if (gapAction == AudioGapAction.RebufferWithResync)
+                    {
+                        Log.Warn($"[A] {(waitTicks > LARGE_GAP_LATE ? "Too Late" : "Too Early")} Frame ({TicksToTimeMini(waitTicks)}), requesting resync ({audioGapGuard.Attempts}/{AudioGapRebufferGuard.MaxResyncAttempts})");
+                        if (!AudioDecoder.OnVideoDemuxer)
+                            decoder.RequiresResync = true;
+                        requiresBuffering = true;
+                        break;
+                    }
 
-                    break;
-                }
-                else if (waitTicks < LARGE_GAP_EARLY) // Too Early
-                {
-                    Log.Warn($"[A] Too Early Frame ({TicksToTimeMini(waitTicks)})");
-
-                    AudioDecoder.Frames.Clear();
-                    aFrame = null;
-                    requiresBuffering = true;
-
-                    break;
+                    if (CanDebug) Log.Debug($"[A] Suppressing out-of-range frame ({TicksToTimeMini(waitTicks)})");
+                    Thread.Sleep(50);
+                    continue;
                 }
                 else if (waitTicks > 10_0000) // Not yet
                     continue;
@@ -989,6 +1124,7 @@ unsafe partial class Player
                 }
 
                 shouldResync = false;
+                audioGapGuard.Reset();
 
                 // Small Adjustement (for early frames)
                 if (waitTicks > 1_0000)
@@ -1035,9 +1171,40 @@ unsafe partial class Player
 
         if (CanInfo) Log.Info($"[A] Finished at {TicksToTimeMini(curTime)}");
     }
+    void TransitionMasterClockInPlace(
+        IExternalAudioClock extClock,
+        bool isExternalNow,
+        long frameTimestampTicks,
+        ref bool wasExternalAudio,
+        ref ExternalClockResyncGuard resyncGuard)
+    {
+        if (isExternalNow)
+        {
+            StopScreamerVASDAudio();
+            wasExternalAudio = true;
+            long extPos = extClock.GetPositionTicks();
+            startTicks = extPos >= 0 ? extPos : frameTimestampTicks;
+            extClock.IsDiscontinuous = false;
+            sw.Restart();
+            resyncGuard.Reset();
+            audioGapGuard.Reset();
+            UpdateCurTime(startTicks, false);
+        }
+        else
+        {
+            wasExternalAudio = false;
+            startTicks = frameTimestampTicks;
+            aFrame = null;
+            sw.Restart();
+            resyncGuard.Reset();
+            audioGapGuard.Reset();
+            if (Audio.isOpened && Audio.Enabled)
+                StartScreamerVASDAudio();
+        }
+    }
     void StartScreamerVASDAudio()
     {
-        if (!Audio.isOpened)
+        if (!Audio.isOpened || !Audio.Enabled || ExternalAudioActive)
             return;
 
         StopScreamerVASDAudio();

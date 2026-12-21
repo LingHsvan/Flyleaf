@@ -22,7 +22,7 @@ unsafe partial class Player
     {
         if (onBufferingStarted != onBufferingCompleted) return;
         BufferingStarted?.Invoke(this, new EventArgs());
-        onBufferingStarted++;
+        Interlocked.Increment(ref onBufferingStarted);
 
         if (CanDebug) Log.Debug($"OnBufferingStarted");
     }
@@ -44,7 +44,7 @@ unsafe partial class Player
         }
 
         BufferingCompleted?.Invoke(this, new BufferingCompletedArgs(error));
-        onBufferingCompleted++;
+        Interlocked.Increment(ref onBufferingCompleted);
         if (CanDebug) Log.Debug($"OnBufferingCompleted{(error != null ? $" (Error: {error})" : "")}");
     }
 

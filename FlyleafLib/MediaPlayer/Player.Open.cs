@@ -478,6 +478,34 @@ unsafe partial class Player
         => OpenAsyncPush(item, defaultVideo, defaultAudio, defaultSubtitles);
 
     /// <summary>
+    /// Determines whether the XAudio2 audio playback thread should start after opening or resyncing an audio stream.
+    /// </summary>
+    public static bool ShouldStartAudioScreamerAfterOpen(
+        Status status,
+        bool requiresBuffering,
+        bool externalAudioActive,
+        bool audioOpened,
+        bool audioEnabled,
+        bool videoOpened)
+        => status == Status.Playing
+           && !requiresBuffering
+           && !externalAudioActive
+           && audioOpened
+           && audioEnabled
+           && videoOpened;
+
+    /// <summary>
+    /// Stops native XAudio2 audio playback and closes Flyleaf's audio decoder/demuxer without stopping video.
+    /// </summary>
+    public void DisableAudioForExternalClock()
+    {
+        StopScreamerVASDAudio();
+        Audio.SetEnabled(false);
+        if (Audio.IsOpened)
+            Audio.Disable();
+    }
+
+    /// <summary>
     /// Opens an external stream (audio/subtitles/video)
     /// </summary>
     /// <param name="extStream">The external stream to open</param>
@@ -497,7 +525,9 @@ unsafe partial class Player
 
         try
         {
-            int syncMs = decoder.GetCurTimeMs();
+            int syncMs = extStream is ExternalAudioStream && decoder.VideoStream != null
+                ? (int)Math.Max(0, curTime / 10_000)
+                : decoder.GetCurTimeMs();
 
             if (LastError != null)
             {
@@ -507,33 +537,40 @@ unsafe partial class Player
 
             if (extStream is ExternalAudioStream)
             {
-                bool shouldStartAudioScreamerForVideo = isScreamerVASDAudio;
                 StopScreamerVASDAudio();
                 if (decoder.VideoStream == null)
                     requiresBuffering = true;
 
                 isAudioSwitch = true;
-                Audio.SetEnabled(true);
-                args = decoder.Open(extStream, false, streamIndex);
+                try
+                {
+                    Audio.SetEnabled(true);
+                    args = decoder.Open(extStream, false, streamIndex);
 
-                if (!args.Success)
+                    if (!args.Success)
+                        return args;
+
+                    if (resync)
+                        ReSync(decoder.AudioStream, syncMs);
+
+                    if (VideoDemuxer.VideoStream == null)
+                    {
+                        isLive = MainDemuxer.IsLive;
+                        duration = MainDemuxer.Duration;
+                    }
+                }
+                finally
                 {
                     isAudioSwitch = false;
-                    return args;
                 }
 
-                if (resync)
-                    ReSync(decoder.AudioStream, syncMs);
-
-                if (VideoDemuxer.VideoStream == null)
-                {
-                    isLive = MainDemuxer.IsLive;
-                    duration = MainDemuxer.Duration;
-                }
-
-                isAudioSwitch = false;
-
-                if (status == Status.Playing && !requiresBuffering && shouldStartAudioScreamerForVideo)
+                if (ShouldStartAudioScreamerAfterOpen(
+                        status,
+                        requiresBuffering,
+                        ExternalAudioActive,
+                        Audio.IsOpened,
+                        Audio.Enabled,
+                        decoder.VideoStream != null))
                     StartScreamerVASDAudio();
             }
             else if (extStream is ExternalVideoStream)
@@ -829,14 +866,30 @@ unsafe partial class Player
         {
             if (stream.Demuxer.Type == MediaType.Audio)
             {
-                bool shouldStartAudioScreamerForVideo = isScreamerVASDAudio;
+                bool fromAudioSwitch = isAudioSwitch;
                 StopScreamerVASDAudio();
 
-                isAudioSwitch = true;
-                decoder.SeekAudio((!VideoDemuxer.Disposed && VideoDemuxer.hlsCtx != null) ? VideoDemuxer.CurPackets.FirstTimestamp / 10000 : -1);
-                isAudioSwitch = false;
+                long audioSyncMs = (!VideoDemuxer.Disposed && VideoDemuxer.hlsCtx != null)
+                    ? VideoDemuxer.CurPackets.FirstTimestamp / 10000
+                    : (syncMs >= 0 ? syncMs : -1);
 
-                if (status == Status.Playing && !requiresBuffering && shouldStartAudioScreamerForVideo)
+                isAudioSwitch = true;
+                try
+                {
+                    decoder.SeekAudio(audioSyncMs);
+                }
+                finally
+                {
+                    isAudioSwitch = fromAudioSwitch;
+                }
+
+                if (!fromAudioSwitch && ShouldStartAudioScreamerAfterOpen(
+                        status,
+                        requiresBuffering,
+                        ExternalAudioActive,
+                        Audio.IsOpened,
+                        Audio.Enabled,
+                        decoder.VideoStream != null))
                     StartScreamerVASDAudio();
                 
             }
