@@ -407,7 +407,19 @@ public class Audio : NotifyPropertyChanged
             }
         }
     }
-    internal long GetBufferedDuration() { lock (locker) { return (long) ((submittedSamples - sourceVoice.State.SamplesPlayed) * sourceSampleRateTb); } }
+    internal long GetBufferedDuration()
+    {
+        lock (locker)
+        {
+            if (sourceVoice == null)
+                return 0;
+
+            ulong played = sourceVoice.State.SamplesPlayed;
+            return submittedSamples > played
+                ? (long)((submittedSamples - played) * sourceSampleRateTb)
+                : 0;
+        }
+    }
     internal long GetDeviceDelay()
     {
         /* TODO
@@ -417,6 +429,9 @@ public class Audio : NotifyPropertyChanged
          */
         lock (locker)
         {
+            if (xaudio2 == null)
+                return TimeSpan.FromMilliseconds(40).Ticks;
+
             var latency = (long) ((xaudio2.PerformanceData.CurrentLatencyInSamples * masterSampleRateTb) - 8_0000);
             if (latency > TimeSpan.FromMilliseconds(500).Ticks)
             {

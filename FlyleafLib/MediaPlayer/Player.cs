@@ -194,6 +194,12 @@ public unsafe partial class Player : NotifyPropertyChanged, IDisposable
     internal Status _Status = Status.Stopped;
     public bool         IsPlaying           => status == Status.Playing;
 
+    /// <summary>Whether queued seek requests are currently waiting to execute.</summary>
+    public bool         HasPendingSeeks     => !seeks.IsEmpty;
+
+    /// <summary>Whether the player is currently inside an unmatched buffering cycle.</summary>
+    public bool         IsBuffering         => Interlocked.Read(ref onBufferingStarted) != Interlocked.Read(ref onBufferingCompleted);
+
     /// <summary>
     /// Whether the player's status is capable of accepting playback commands
     /// </summary>
