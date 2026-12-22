@@ -167,6 +167,12 @@ public unsafe partial class AudioDecoder : DecoderBase
         }
     }
 
+    /// <summary>
+    /// Determines whether the decoder should enter <see cref="RawPacketBackpressureWait"/> after publishing its cancellation token.
+    /// </summary>
+    public static bool ShouldEnterRawBackpressureWait(Status status, bool hasRawPacketTap, bool hasBackpressureWait)
+        => status == Status.QueueFull && hasRawPacketTap && hasBackpressureWait;
+
     protected override void OnStatusChanged(Status status)
     {
         if (status != Status.Running && status != Status.QueueFull)
@@ -249,7 +255,7 @@ public unsafe partial class AudioDecoder : DecoderBase
                         rawBackpressureCts = waitCts;
                     try
                     {
-                        if (Status == Status.QueueFull)
+                        if (ShouldEnterRawBackpressureWait(Status, RawPacketTap != null, RawPacketBackpressureWait != null))
                             ready = waitBackpressure(waitCts.Token);
                     }
                     catch (OperationCanceledException)
@@ -372,7 +378,7 @@ public unsafe partial class AudioDecoder : DecoderBase
                     if (resyncWithVideoRequired)
                     {
                         Monitor.Exit(lockCodecCtx);
-                        while (VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
+                        while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
                             Thread.Sleep(10);
                         Monitor.Enter(lockCodecCtx);
 
@@ -519,7 +525,7 @@ public unsafe partial class AudioDecoder : DecoderBase
                     {
                         Monitor.Exit(lockCodecCtx);
                         // TODO: in case of long distance will spin (CPU issue), possible reseek?
-                        while (VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
+                        while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
                             Thread.Sleep(10);
                         Monitor.Enter(lockCodecCtx);
                         

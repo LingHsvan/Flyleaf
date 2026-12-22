@@ -499,10 +499,14 @@ unsafe partial class Player
     /// </summary>
     public void DisableAudioForExternalClock()
     {
-        StopScreamerVASDAudio();
-        Audio.SetEnabled(false);
-        if (Audio.IsOpened)
-            Audio.Disable();
+        // Serialize audio thread stop + Enabled/Disable teardown with StartScreamerVASDAudio to close the TOCTOU window.
+        lock (lockScreamerVASDAudio)
+        {
+            StopScreamerVASDAudioLocked();
+            Audio.SetEnabled(false);
+            if (Audio.IsOpened)
+                Audio.Disable();
+        }
     }
 
     /// <summary>
