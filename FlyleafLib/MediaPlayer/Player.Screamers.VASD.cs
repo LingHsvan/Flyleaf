@@ -9,21 +9,32 @@ namespace FlyleafLib.MediaPlayer;
 unsafe partial class Player
 {
     const int MAX_DEQUEUE_RETRIES = 20; // (Ms) Tries to avoid re-buffering by waiting the decoder to catch up
+    readonly object lockScreamerVASDAudio = new();
     volatile bool isScreamerVASDAudio;
     volatile bool stopScreamerVASDAudio;
+    volatile IExternalAudioClock externalAudioClock;
+    volatile Func<long, bool> externalClockResyncHandler;
     long startTicks, lastSpeedChangeTicks;
 
     /// <summary>
     /// Optional external audio master clock (e.g., WinRT Dolby Atmos or WASAPI Exclusive IEC 61937 passthrough).
     /// When active, ScreamerVASD skips internal XAudio2 playback and synchronizes video frames against this clock.
     /// </summary>
-    public IExternalAudioClock ExternalAudioClock { get; set; }
+    public IExternalAudioClock ExternalAudioClock
+    {
+        get => externalAudioClock;
+        set => externalAudioClock = value;
+    }
 
     /// <summary>
     /// Optional callback invoked when video PTS and an active external audio clock diverge beyond
     /// <see cref="ExternalClockResyncGuard.DesyncThresholdMs"/>. Returns true if the host initiated resync.
     /// </summary>
-    public Func<long, bool> ExternalClockResyncHandler { get; set; }
+    public Func<long, bool> ExternalClockResyncHandler
+    {
+        get => externalClockResyncHandler;
+        set => externalClockResyncHandler = value;
+    }
 
     /// <summary>Action returned by <see cref="ExternalClockResyncGuard"/>.</summary>
     public enum ExternalClockResyncAction
@@ -188,6 +199,45 @@ unsafe partial class Player
         double effSpeed = speed > 0 ? speed : 1.0;
         return (int)((((frameTimestampTicks - startTicks) / effSpeed) - elapsedTicks) / 10_000);
     }
+
+    /// <summary>
+    /// Invokes <paramref name="handler"/> for an external clock resync attempt. Returning <c>false</c> defers the
+    /// attempt without consuming the retry budget, whereas throwing an exception keeps the attempt counted so
+    /// repeated faults stop at <see cref="ExternalClockResyncGuard.MaxAttempts"/>.
+    /// </summary>
+    public static bool TryInvokeExternalClockResyncHandler(
+        Func<long, bool> handler,
+        long timestampTicks,
+        ref ExternalClockResyncGuard guard,
+        long nowMonoTicks,
+        out bool threw,
+        out Exception error)
+    {
+        threw = false;
+        error = null;
+        bool accepted = false;
+        try
+        {
+            accepted = handler(timestampTicks);
+        }
+        catch (Exception ex)
+        {
+            threw = true;
+            error = ex;
+            return false;
+        }
+
+        if (!accepted)
+            guard.DeferPendingAttempt(nowMonoTicks);
+
+        return accepted;
+    }
+
+    /// <summary>
+    /// Returns true when the latest external-clock activation state differs from the previously active master clock mode.
+    /// </summary>
+    public static bool ShouldTransitionMasterClock(bool latestIsExternal, bool wasExternalAudio)
+        => latestIsExternal != wasExternalAudio;
 
     /// <summary>
     /// Returns true when lagging video should re-enter BufferVASD instead of dropping frames to catch up.
@@ -660,16 +710,15 @@ unsafe partial class Player
                 var resyncAction = resyncGuard.Evaluate(vDistanceMs, nowMonoTicks, resyncHandler != null);
                 if (resyncAction == ExternalClockResyncAction.RequestResync)
                 {
-                    bool accepted = false;
-                    try { accepted = resyncHandler(vFrame.Timestamp); } catch { }
-                    if (accepted)
+                    if (TryInvokeExternalClockResyncHandler(resyncHandler, vFrame.Timestamp, ref resyncGuard, nowMonoTicks, out bool threw, out var resyncEx))
                     {
                         if (CanWarn)
                             Log.Warn($"[V] External clock desync ({vDistanceMs}ms), requesting resync ({resyncGuard.Attempts}/{ExternalClockResyncGuard.MaxAttempts}) to {TicksToTimeMini(vFrame.Timestamp)}");
                         Thread.Sleep(10);
                         continue;
                     }
-                    resyncGuard.DeferPendingAttempt(nowMonoTicks);
+                    if (threw && CanWarn)
+                        Log.Warn($"[V] External clock resync handler threw ({resyncGuard.Attempts}/{ExternalClockResyncGuard.MaxAttempts}): {resyncEx?.Message}");
                 }
                 else if (resyncAction == ExternalClockResyncAction.WaitForResync)
                 {
@@ -743,8 +792,11 @@ unsafe partial class Player
                     bool latestIsExternal = latestExtClock is { IsActive: true };
                     if (vFrame != null)
                     {
-                        TransitionMasterClockInPlace(latestExtClock, latestIsExternal, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard);
-                        lastBufferCompletedMonoMs = Environment.TickCount64;
+                        if (ShouldTransitionMasterClock(latestIsExternal, wasExternalAudio))
+                        {
+                            TransitionMasterClockInPlace(latestExtClock, latestIsExternal, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard);
+                            lastBufferCompletedMonoMs = Environment.TickCount64;
+                        }
                         if (!Renderer.RenderPlay(vFrame, secondField))
                         {
                             framesFailed++;
@@ -857,10 +909,11 @@ unsafe partial class Player
             }
 
             // Subs | Data (just transfered for now TBR - might lose sync with video above)
+            double effSpeed = speed > 0 ? speed : 1.0;
             if (Subtitles.isOpened)
             {
-                elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, ExternalAudioClock, startTicks, speed);
-                long subtitleTime = startTicks + (long)(elapsedTicks * speed);
+                elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, extClock, startTicks, effSpeed);
+                long subtitleTime = startTicks + (long)(elapsedTicks * effSpeed);
                 if (sFramePrev is { } previous && subtitleTime >= previous.Timestamp + previous.duration * 10000L)
                 {
                     Renderer.SubsClearBitmap();
@@ -868,7 +921,7 @@ unsafe partial class Player
                 }
 
                 // Text activation and expiration use the same clock so adjacent cues never stack.
-                long bitmapDue = subtitleTime + (long)(30 * 10000L * speed);
+                long bitmapDue = subtitleTime + (long)(30 * 10000L * effSpeed);
                 while (!isSubsSwitch && SubtitlesDecoder.Frames.TryPeek(out var nextCue)
                     && nextCue.Timestamp <= (string.IsNullOrEmpty(nextCue.text) ? bitmapDue : subtitleTime))
                 {
@@ -898,13 +951,13 @@ unsafe partial class Player
 
             if (Data.isOpened)
             {
-                elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, ExternalAudioClock, startTicks, speed);
+                elapsedTicks = ComputeElapsedTicks(sw.ElapsedTicks, SWFREQ_TO_TICKS, extClock, startTicks, effSpeed);
 
                 if (dFrame == null && !isDataSwitch)
                     DataDecoder.Frames.TryPeek(out dFrame);
 
                 dDistanceMs = dFrame != null
-                    ? (int)((((dFrame.Timestamp - startTicks) / speed) - elapsedTicks) / 10000)
+                    ? (int)((((dFrame.Timestamp - startTicks) / effSpeed) - elapsedTicks) / 10000)
                     : int.MaxValue;
 
                 if (dFrame != null)
@@ -1062,7 +1115,8 @@ unsafe partial class Player
 
                 delayTicks  = Audio.GetDeviceDelay();
                 elapsedTicks= (long)(sw.ElapsedTicks * SWFREQ_TO_TICKS);
-                waitTicks   = (long)((aFrame.Timestamp - startTicks) / speed) - (elapsedTicks + delayTicks); // TODO: crash on AllocateCircularBuffer
+                double effSpeed = speed > 0 ? speed : 1.0;
+                waitTicks   = (long)((aFrame.Timestamp - startTicks) / effSpeed) - (elapsedTicks + delayTicks); // TODO: crash on AllocateCircularBuffer
 
                 // Guard large A/V gaps with bounded resync retries so broken audio timestamps never loop requiresBuffering forever.
                 if (waitTicks > LARGE_GAP_LATE || waitTicks < LARGE_GAP_EARLY)
@@ -1096,7 +1150,7 @@ unsafe partial class Player
                     while (AudioDecoder.Frames.TryDequeue(out aFrame) && aFrame != null)
                     {
                         Audio.framesDropped++;
-                        waitTicks = (long)((aFrame.Timestamp - startTicks) / speed) - (elapsedTicks + delayTicks);
+                        waitTicks = (long)((aFrame.Timestamp - startTicks) / effSpeed) - (elapsedTicks + delayTicks);
                         if (waitTicks >= -10_0000)
                             break;
                     }
@@ -1204,21 +1258,29 @@ unsafe partial class Player
     }
     void StartScreamerVASDAudio()
     {
-        if (!Audio.isOpened || !Audio.Enabled || ExternalAudioActive)
-            return;
-
-        StopScreamerVASDAudio();
-        isScreamerVASDAudio = true;
-        Thread t = new(ScreamerVASDAudio) // try-catch
+        lock (lockScreamerVASDAudio)
         {
-            #if DEBUG
-            Name            = $"[#{PlayerId}] [A] Playback",
-            #endif
-            IsBackground    = true
-        };
-        t.Start();
+            if (!Audio.isOpened || !Audio.Enabled || ExternalAudioActive)
+                return;
+
+            StopScreamerVASDAudioLocked();
+            isScreamerVASDAudio = true;
+            Thread t = new(ScreamerVASDAudio) // try-catch
+            {
+                #if DEBUG
+                Name            = $"[#{PlayerId}] [A] Playback",
+                #endif
+                IsBackground    = true
+            };
+            t.Start();
+        }
     }
     void StopScreamerVASDAudio()
+    {
+        lock (lockScreamerVASDAudio)
+            StopScreamerVASDAudioLocked();
+    }
+    void StopScreamerVASDAudioLocked()
     {
         stopScreamerVASDAudio = true;
         while(isScreamerVASDAudio)
