@@ -68,6 +68,8 @@ unsafe partial class Player
     private void Decoder_AudioCodecChanged(DecoderBase x)
     {
         Audio.Refresh();
+        if (Audio.IsOpenedRealtime && Audio.Enabled)
+            Audio.EnsureInitializedFromDecoder();
         UIAll();
     }
     private void Decoder_AudioFormatChanged(AudioDecoder x)
@@ -82,7 +84,9 @@ unsafe partial class Player
     {
         Audio.SetDelay(0);
         Audio.Refresh();
-        canPlay     = Video.IsOpened || Audio.IsOpened;
+        if (Audio.IsOpenedRealtime && Audio.Enabled)
+            Audio.EnsureInitializedFromDecoder();
+        canPlay     = Video.IsOpened || Audio.IsOpenedRealtime;
         UpdateMainDemuxer();
         isLive      = MainDemuxer.IsLive;
         duration    = MainDemuxer.Duration;
@@ -509,6 +513,11 @@ unsafe partial class Player
         }
     }
 
+    static ExternalStreamOpenedArgs CreateExternalStreamArgs(ExternalStream extStream, string error = null)
+        => extStream is ExternalVideoStream ev ? new OpenExternalVideoStreamCompletedArgs(ev, error: error)
+         : extStream is ExternalAudioStream ea ? new OpenExternalAudioStreamCompletedArgs(ea, error: error)
+         : new OpenExternalSubtitlesStreamCompletedArgs(extStream as ExternalSubtitlesStream, error: error);
+
     /// <summary>
     /// Opens an external stream (audio/subtitles/video)
     /// </summary>
@@ -555,13 +564,20 @@ unsafe partial class Player
                         return args;
 
                     if (resync)
+                    {
+                        if (decoder.VideoStream != null)
+                            syncMs = (int)Math.Max(0, curTime / 10_000);
                         ReSync(decoder.AudioStream, syncMs);
+                    }
 
                     if (VideoDemuxer.VideoStream == null)
                     {
                         isLive = MainDemuxer.IsLive;
                         duration = MainDemuxer.Duration;
                     }
+
+                    if (Audio.IsOpenedRealtime && Audio.Enabled)
+                        Audio.EnsureInitializedFromDecoder();
                 }
                 finally
                 {
@@ -572,7 +588,7 @@ unsafe partial class Player
                         status,
                         requiresBuffering,
                         ExternalAudioActive,
-                        Audio.IsOpened,
+                        Audio.IsOpenedRealtime,
                         Audio.Enabled,
                         decoder.VideoStream != null))
                     StartScreamerVASDAudio();
@@ -614,7 +630,7 @@ unsafe partial class Player
             {
                 if (!Video.IsOpened && (!Audio.IsOpened || GetUrlExtention(extStream.Url ?? "") != "lrc"))
                 {
-                    args.Error = "Subtitles require video or an open audio track with LRC lyrics";
+                    args = CreateExternalStreamArgs(extStream, "Subtitles require video or an open audio track with LRC lyrics");
                     return args;
                 }
 
@@ -626,16 +642,20 @@ unsafe partial class Player
 
         } catch (Exception e)
         {
+            args ??= CreateExternalStreamArgs(extStream);
             args.Error = !args.Success ? args.Error + "\r\n" + e.Message : e.Message;
             return args;
         } finally
         {
-            if (extStream is ExternalVideoStream)
-                OnOpenExternalVideoStreamCompleted((OpenExternalVideoStreamCompletedArgs)args);
-            else if (extStream is ExternalAudioStream)
-                OnOpenExternalAudioStreamCompleted((OpenExternalAudioStreamCompletedArgs)args);
-            else
-                OnOpenExternalSubtitlesStreamCompleted((OpenExternalSubtitlesStreamCompletedArgs)args);
+            if (args != null)
+            {
+                if (extStream is ExternalVideoStream)
+                    OnOpenExternalVideoStreamCompleted((OpenExternalVideoStreamCompletedArgs)args);
+                else if (extStream is ExternalAudioStream)
+                    OnOpenExternalAudioStreamCompleted((OpenExternalAudioStreamCompletedArgs)args);
+                else
+                    OnOpenExternalSubtitlesStreamCompleted((OpenExternalSubtitlesStreamCompletedArgs)args);
+            }
         }
     }
 

@@ -199,6 +199,9 @@ public unsafe partial class DecoderContext : PluginHandler
     {
         VideoDecoder.Renderer?.ClearScreen();
         RequiresResync = false;
+        ClosedAudioStream = null;
+        ClosedVideoStream = null;
+        ClosedSubtitlesStream = null;
 
         OnInitializing();
         Stop(reuseRenderer);

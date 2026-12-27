@@ -507,15 +507,17 @@ public partial class DecoderContext
         try
         {
             Demuxer demuxer;
+            var selected = Playlist?.Selected;
 
             if (extStream is ExternalVideoStream)
             {
-                args = new OpenExternalVideoStreamCompletedArgs((ExternalVideoStream) extStream, Playlist.Selected.ExternalVideoStream);
+                args = new OpenExternalVideoStreamCompletedArgs((ExternalVideoStream) extStream, selected?.ExternalVideoStream);
 
                 if (args.OldExtStream != null)
                     args.OldExtStream.Enabled = false;
 
-                Playlist.Selected.ExternalVideoStream = (ExternalVideoStream) extStream;
+                if (selected != null)
+                    selected.ExternalVideoStream = (ExternalVideoStream) extStream;
 
                 foreach(var plugin in Plugins.Values)
                     plugin.OnOpenExternalVideo();
@@ -524,12 +526,13 @@ public partial class DecoderContext
             }
             else if (extStream is ExternalAudioStream)
             {
-                args = new OpenExternalAudioStreamCompletedArgs((ExternalAudioStream) extStream, Playlist.Selected.ExternalAudioStream);
+                args = new OpenExternalAudioStreamCompletedArgs((ExternalAudioStream) extStream, selected?.ExternalAudioStream);
 
                 if (args.OldExtStream != null)
                     args.OldExtStream.Enabled = false;
 
-                Playlist.Selected.ExternalAudioStream = (ExternalAudioStream) extStream;
+                if (selected != null)
+                    selected.ExternalAudioStream = (ExternalAudioStream) extStream;
 
                 foreach(var plugin in Plugins.Values)
                     plugin.OnOpenExternalAudio();
@@ -538,15 +541,17 @@ public partial class DecoderContext
             }
             else
             {
-                args = new OpenExternalSubtitlesStreamCompletedArgs((ExternalSubtitlesStream) extStream, Playlist.Selected.ExternalSubtitlesStream);
+                var extSubs = (ExternalSubtitlesStream) extStream;
+                args = new OpenExternalSubtitlesStreamCompletedArgs(extSubs, selected?.ExternalSubtitlesStream);
 
                 if (args.OldExtStream != null)
                     args.OldExtStream.Enabled = false;
 
-                Playlist.Selected.ExternalSubtitlesStream = (ExternalSubtitlesStream) extStream;
+                if (selected != null)
+                    selected.ExternalSubtitlesStream = extSubs;
 
-                if (!Playlist.Selected.ExternalSubtitlesStream.Downloaded)
-                    DownloadSubtitles(Playlist.Selected.ExternalSubtitlesStream);
+                if (!extSubs.Downloaded)
+                    DownloadSubtitles(extSubs);
 
                 foreach(var plugin in Plugins.Values)
                     plugin.OnOpenExternalSubtitles();
@@ -615,6 +620,9 @@ public partial class DecoderContext
         }
         catch (Exception e)
         {
+            args ??= extStream is ExternalVideoStream ev ? new OpenExternalVideoStreamCompletedArgs(ev)
+                   : extStream is ExternalAudioStream ea ? new OpenExternalAudioStreamCompletedArgs(ea)
+                   : new OpenExternalSubtitlesStreamCompletedArgs(extStream as ExternalSubtitlesStream);
             args.Error = !args.Success ? args.Error + "\r\n" + e.Message : e.Message;
             return args;
         }
@@ -630,7 +638,7 @@ public partial class DecoderContext
                 {
                     if (SubtitlesDecoder.HasLyrics)
                         SubtitlesDecoder.Dispose();
-                    if (Playlist.Selected.ExternalSubtitlesStream == extStream)
+                    if (Playlist?.Selected != null && Playlist.Selected.ExternalSubtitlesStream == extStream)
                         Playlist.Selected.ExternalSubtitlesStream = null;
                 }
 
@@ -1113,12 +1121,13 @@ public partial class DecoderContext
     #region Close (Only For EnableDecoding)
     public void CloseAudio()
     {
-        ClosedAudioStream = new Tuple<ExternalAudioStream, int>(Playlist.Selected.ExternalAudioStream, AudioStream != null ? AudioStream.StreamIndex : -1);
+        var selected = Playlist?.Selected;
+        ClosedAudioStream = new Tuple<ExternalAudioStream, int>(selected?.ExternalAudioStream, AudioStream != null ? AudioStream.StreamIndex : -1);
 
-        if (Playlist.Selected.ExternalAudioStream != null)
+        if (selected?.ExternalAudioStream != null)
         {
-            Playlist.Selected.ExternalAudioStream.Enabled = false;
-            Playlist.Selected.ExternalAudioStream = null;
+            selected.ExternalAudioStream.Enabled = false;
+            selected.ExternalAudioStream = null;
         }
 
         AudioDecoder.Dispose(true);
@@ -1127,12 +1136,13 @@ public partial class DecoderContext
     {
         CancelVideoPreviewWarmup();
         bool hadVideo = !VideoDecoder.Disposed;
-        ClosedVideoStream = new Tuple<ExternalVideoStream, int>(Playlist.Selected.ExternalVideoStream, VideoStream != null ? VideoStream.StreamIndex : -1);
+        var selected = Playlist?.Selected;
+        ClosedVideoStream = new Tuple<ExternalVideoStream, int>(selected?.ExternalVideoStream, VideoStream != null ? VideoStream.StreamIndex : -1);
 
-        if (Playlist.Selected.ExternalVideoStream != null)
+        if (selected?.ExternalVideoStream != null)
         {
-            Playlist.Selected.ExternalVideoStream.Enabled = false;
-            Playlist.Selected.ExternalVideoStream = null;
+            selected.ExternalVideoStream.Enabled = false;
+            selected.ExternalVideoStream = null;
         }
 
         VideoDecoder.Dispose(true);
@@ -1142,12 +1152,13 @@ public partial class DecoderContext
     }
     public void CloseSubtitles()
     {
-        ClosedSubtitlesStream = new Tuple<ExternalSubtitlesStream, int>(Playlist.Selected.ExternalSubtitlesStream, SubtitlesStream != null ? SubtitlesStream.StreamIndex : -1);
+        var selected = Playlist?.Selected;
+        ClosedSubtitlesStream = new Tuple<ExternalSubtitlesStream, int>(selected?.ExternalSubtitlesStream, SubtitlesStream != null ? SubtitlesStream.StreamIndex : -1);
 
-        if (Playlist.Selected.ExternalSubtitlesStream != null)
+        if (selected?.ExternalSubtitlesStream != null)
         {
-            Playlist.Selected.ExternalSubtitlesStream.Enabled = false;
-            Playlist.Selected.ExternalSubtitlesStream = null;
+            selected.ExternalSubtitlesStream.Enabled = false;
+            selected.ExternalSubtitlesStream = null;
         }
 
         SubtitlesDecoder.Dispose(true);
