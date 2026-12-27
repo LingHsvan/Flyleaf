@@ -12,6 +12,184 @@ namespace FlyleafLib.MediaPlayer;
 /// <summary>The format of an active XAudio2 voice.</summary>
 public sealed record AudioVoiceFormat(int SampleRate, string ChannelLayout, int? BitsPerSample = null, bool? FloatingPoint = null);
 
+/// <summary>Describes the normalized PCM format submitted to an XAudio2 source voice.</summary>
+public readonly record struct AudioPcmFormatSpec(int SampleRate, int BitsPerSample, int Channels, int ChannelMask, bool IsFloat)
+{
+    /// <summary>Gets whether the format has positive sample rate, bit depth, and channel count.</summary>
+    public bool IsValid => SampleRate > 0 && BitsPerSample > 0 && Channels > 0;
+}
+
+/// <summary>Initialization strategy chosen by <see cref="AudioVoiceLifecycle"/>.</summary>
+public enum AudioVoiceInitPlan
+{
+    /// <summary>Skip initialization because prerequisites are not met.</summary>
+    Skip,
+
+    /// <summary>Reuse the existing XAudio2 engine, mastering voice, and source voice.</summary>
+    ReuseAll,
+
+    /// <summary>Reuse the existing XAudio2 engine and mastering voice and recreate only the source voice.</summary>
+    RecreateSourceVoice,
+
+    /// <summary>Dispose and rebuild the XAudio2 engine, mastering voice, and source voice.</summary>
+    FullRebuild,
+}
+
+/// <summary>
+/// Pure-logic lifecycle coordinator for XAudio2 voice creation, reuse, and decoder-driven recovery
+/// (for example when switching from an external clock route back to native XAudio2 audio).
+/// </summary>
+public sealed class AudioVoiceLifecycle
+{
+    /// <summary>Gets whether an XAudio2 engine and mastering voice are currently active.</summary>
+    public bool HasEngine { get; private set; }
+
+    /// <summary>Gets whether an XAudio2 source voice is currently active.</summary>
+    public bool HasSourceVoice { get; private set; }
+
+    /// <summary>Gets the device identifier associated with the active mastering voice.</summary>
+    public string ActiveDeviceId { get; private set; } = string.Empty;
+
+    /// <summary>Gets the PCM format configured on the active source voice.</summary>
+    public AudioPcmFormatSpec ActiveFormat { get; private set; }
+
+    /// <summary>Gets whether both the engine and source voice are ready with a valid format.</summary>
+    public bool IsDeviceReady => HasEngine && HasSourceVoice && ActiveFormat.IsValid;
+
+    /// <summary>
+    /// Returns true when initialization should proceed. Format-change callbacks from an active decoder are allowed
+    /// even before <c>Decoder_OpenAudioStreamCompleted</c> sets <paramref name="isOpened"/>.
+    /// </summary>
+    public static bool ShouldAllowInitialize(bool isOpened, bool fromFormatChanged, bool decoderActive)
+        => isOpened || (fromFormatChanged && decoderActive);
+
+    /// <summary>Selects the minimal XAudio2 voice initialization plan for the requested device and format.</summary>
+    public static AudioVoiceInitPlan PlanInitialization(
+        bool hasEngine,
+        bool hasSourceVoice,
+        string activeDeviceId,
+        string requestedDeviceId,
+        AudioPcmFormatSpec currentFormat,
+        AudioPcmFormatSpec targetFormat,
+        bool forceFullRebuild = false)
+    {
+        if (!targetFormat.IsValid)
+            return AudioVoiceInitPlan.Skip;
+
+        if (!hasEngine || forceFullRebuild || !string.Equals(activeDeviceId ?? string.Empty, requestedDeviceId ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+            return AudioVoiceInitPlan.FullRebuild;
+
+        if (hasSourceVoice && currentFormat == targetFormat)
+            return AudioVoiceInitPlan.ReuseAll;
+
+        return AudioVoiceInitPlan.RecreateSourceVoice;
+    }
+
+    /// <summary>
+    /// Executes voice initialization using <see cref="ShouldAllowInitialize"/> and <see cref="PlanInitialization"/>.
+    /// Falls back from <see cref="AudioVoiceInitPlan.RecreateSourceVoice"/> to <see cref="AudioVoiceInitPlan.FullRebuild"/> on error.
+    /// </summary>
+    public AudioVoiceInitPlan Initialize(
+        bool isOpened,
+        bool fromFormatChanged,
+        bool decoderActive,
+        AudioPcmFormatSpec targetFormat,
+        string requestedDeviceId,
+        bool forceFullRebuild,
+        Action onReuseAll,
+        Action<AudioPcmFormatSpec> onRecreateSourceVoice,
+        Action<string, AudioPcmFormatSpec> onFullRebuild)
+    {
+        if (!ShouldAllowInitialize(isOpened, fromFormatChanged, decoderActive))
+            return AudioVoiceInitPlan.Skip;
+
+        var plan = PlanInitialization(
+            HasEngine,
+            HasSourceVoice,
+            ActiveDeviceId,
+            requestedDeviceId,
+            ActiveFormat,
+            targetFormat,
+            forceFullRebuild);
+        if (plan == AudioVoiceInitPlan.Skip)
+            return AudioVoiceInitPlan.Skip;
+
+        string normalizedDevice = requestedDeviceId ?? string.Empty;
+        try
+        {
+            if (plan == AudioVoiceInitPlan.ReuseAll)
+            {
+                onReuseAll();
+            }
+            else if (plan == AudioVoiceInitPlan.RecreateSourceVoice)
+            {
+                try
+                {
+                    onRecreateSourceVoice(targetFormat);
+                }
+                catch
+                {
+                    plan = AudioVoiceInitPlan.FullRebuild;
+                    onFullRebuild(normalizedDevice, targetFormat);
+                }
+            }
+            else
+            {
+                onFullRebuild(normalizedDevice, targetFormat);
+            }
+
+            HasEngine = true;
+            HasSourceVoice = true;
+            ActiveDeviceId = normalizedDevice;
+            ActiveFormat = targetFormat;
+            return plan;
+        }
+        catch
+        {
+            Reset();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Ensures XAudio2 is initialized from the active decoder if <paramref name="isOpened"/> and <paramref name="enabled"/>
+    /// are true while the device is not yet ready.
+    /// </summary>
+    public AudioVoiceInitPlan EnsureInitializedFromDecoder(
+        bool isOpened,
+        bool enabled,
+        bool decoderActive,
+        AudioPcmFormatSpec decoderFormat,
+        string requestedDeviceId,
+        Action onReuseAll,
+        Action<AudioPcmFormatSpec> onRecreateSourceVoice,
+        Action<string, AudioPcmFormatSpec> onFullRebuild)
+    {
+        if (!isOpened || !enabled || IsDeviceReady || !decoderActive || !decoderFormat.IsValid)
+            return AudioVoiceInitPlan.Skip;
+
+        return Initialize(
+            isOpened: true,
+            fromFormatChanged: true,
+            decoderActive: true,
+            targetFormat: decoderFormat,
+            requestedDeviceId: requestedDeviceId,
+            forceFullRebuild: false,
+            onReuseAll: onReuseAll,
+            onRecreateSourceVoice: onRecreateSourceVoice,
+            onFullRebuild: onFullRebuild);
+    }
+
+    /// <summary>Clears active engine, voice, device, and format tracking state.</summary>
+    public void Reset()
+    {
+        HasEngine = false;
+        HasSourceVoice = false;
+        ActiveDeviceId = string.Empty;
+        ActiveFormat = default;
+    }
+}
+
 public class Audio : NotifyPropertyChanged
 {
     /// <summary>The PCM format submitted to XAudio2.</summary>
@@ -60,6 +238,33 @@ public class Audio : NotifyPropertyChanged
     /// </summary>
     public bool     IsOpened        { get => isOpened;          internal set => Set(ref _IsOpened, value); }
     internal bool   _IsOpened, isOpened;
+
+    /// <summary>Gets whether the audio output engine and source voice are currently ready for sample submission.</summary>
+    public bool IsDeviceReady
+    {
+        get
+        {
+            lock (locker)
+                return xaudio2 != null && masteringVoice != null && sourceVoice != null && waveFormat.SampleRate > 0;
+        }
+    }
+
+    /// <summary>Gets whether an audio stream is opened immediately without waiting for UI-dispatched property updates.</summary>
+    public bool IsOpenedRealtime
+        => Volatile.Read(ref isOpened) || (decoder?.AudioStream != null && decoder.AudioDecoder != null && !decoder.AudioDecoder.Disposed);
+
+    /// <summary>Gets the opened audio stream index immediately without waiting for UI-dispatched property updates.</summary>
+    public int StreamIndexRealtime
+    {
+        get
+        {
+            int idx = Volatile.Read(ref streamIndex);
+            if (idx >= 0)
+                return idx;
+            var st = decoder?.AudioStream;
+            return st != null && decoder?.AudioDecoder != null && !decoder.AudioDecoder.Disposed ? st.StreamIndex : -1;
+        }
+    }
 
     public string   Codec           { get => codec;             internal set => Set(ref _Codec, value); }
     internal string _Codec, codec;
@@ -200,6 +405,8 @@ public class Audio : NotifyPropertyChanged
     internal readonly object
                             locker = new();
 
+    readonly AudioVoiceLifecycle
+                            voiceLifecycle = new();
     IXAudio2                xaudio2;
     internal IXAudio2MasteringVoice
                             masteringVoice;
@@ -272,6 +479,25 @@ public class Audio : NotifyPropertyChanged
         Volume = Config.Audio.VolumeMax / 2;
     }
 
+    /// <summary>Ensures the audio output engine and source voice are initialized from the active decoder if not yet ready.</summary>
+    public void EnsureInitializedFromDecoder()
+    {
+        lock (locker)
+        {
+            if (!IsOpenedRealtime || !Enabled || IsDeviceReady)
+                return;
+
+            var audioDec = decoder?.AudioDecoder;
+            if (decoder?.AudioStream == null || audioDec == null || audioDec.Disposed)
+                return;
+
+            if (audioDec.SampleRate <= 0 || audioDec.ChannelLayout.nb_channels <= 0 || audioDec.SampleFormat == AVSampleFormat.None)
+                return;
+
+            Initialize(fromFormatChanged: true);
+        }
+    }
+
     internal void Initialize(bool fromFormatChanged = false)
     {
         lock (locker)
@@ -282,73 +508,156 @@ public class Audio : NotifyPropertyChanged
                 return;
             }
 
-            if (!isOpened)
+            var audioDec = decoder?.AudioDecoder;
+            bool decoderActive = decoder?.AudioStream != null && audioDec != null && !audioDec.Disposed;
+            if (!AudioVoiceLifecycle.ShouldAllowInitialize(Volatile.Read(ref isOpened), fromFormatChanged, decoderActive))
                 return;
 
-            if (fromFormatChanged)
+            AudioPcmFormatSpec targetFormat;
+            WaveFormatExtensible targetWaveFormat;
+            string channelLayoutStr;
+            string sampleFormatStr;
+
+            if (fromFormatChanged || (waveFormat.SampleRate <= 0 && decoderActive && audioDec.SampleRate > 0))
             {
-                waveFormat = new(decoder.AudioDecoder.SampleRate, av_get_bytes_per_sample(decoder.AudioDecoder.SampleFormat) * 8, decoder.AudioDecoder.ChannelLayout.nb_channels)
+                if (!decoderActive)
+                    return;
+
+                int bits = av_get_bytes_per_sample(audioDec.SampleFormat) * 8;
+                int channels = audioDec.ChannelLayout.nb_channels;
+                int mask = (int)audioDec.ChannelLayout.u.mask;
+                bool isFloat = audioDec.SampleFormat == AVSampleFormat.Flt;
+                targetFormat = new(audioDec.SampleRate, bits, channels, mask, isFloat);
+                targetWaveFormat = new(targetFormat.SampleRate, targetFormat.BitsPerSample, targetFormat.Channels)
                 {
-                    ChannelMask     = (int)decoder.AudioDecoder.ChannelLayout.u.mask,
-                    GuidSubFormat   = decoder.AudioDecoder.SampleFormat == AVSampleFormat.Flt ? SubTypeIeeeFloat : SubTypePcm
+                    ChannelMask     = targetFormat.ChannelMask,
+                    GuidSubFormat   = targetFormat.IsFloat ? SubTypeIeeeFloat : SubTypePcm
                 };
+                channelLayoutStr = audioDec.ChannelLayoutStr;
+                sampleFormatStr  = audioDec.SampleFormat.ToString().ToLower();
+            }
+            else
+            {
+                targetWaveFormat = waveFormat;
+                targetFormat = new(
+                    waveFormat.SampleRate,
+                    waveFormat.BitsPerSample,
+                    waveFormat.Channels,
+                    waveFormat.ChannelMask,
+                    waveFormat.GuidSubFormat == SubTypeIeeeFloat);
+                channelLayoutStr = decoderActive ? audioDec.ChannelLayoutStr : channelLayout;
+                sampleFormatStr  = decoderActive ? audioDec.SampleFormat.ToString().ToLower() : sampleFormat;
             }
 
-            if (waveFormat.SampleRate <= 0)
+            if (!targetFormat.IsValid)
             {   // Possible with AllowFindStreamInfo = false
-                player.Log.Error($"Audio initialization failed");
-                Task.Run(Disable);
+                player.Log.Error($"Audio initialization skipped: invalid format ({targetFormat.SampleRate}Hz/{targetFormat.BitsPerSample}-bit/{targetFormat.Channels}ch)");
                 return;
             }
 
-            Dispose();
+            string requestedDeviceId = _Device == Engine.Audio.DefaultDevice ? string.Empty : (_Device?.Id ?? string.Empty);
 
             try
             {
-                xaudio2 = XAudio2Create();
-                if (xaudio2 == null)
-                {
-                    Engine.Audio.Failed = true;
-                    return;
-                }
+                voiceLifecycle.Initialize(
+                    isOpened: Volatile.Read(ref isOpened),
+                    fromFormatChanged: fromFormatChanged,
+                    decoderActive: decoderActive,
+                    targetFormat: targetFormat,
+                    requestedDeviceId: requestedDeviceId,
+                    forceFullRebuild: false,
+                    onReuseAll: () =>
+                    {
+                        ClearBuffer();
+                        if (sourceVoice != null)
+                            sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
+                        if (SourceVoiceFormat == null
+                            || SourceVoiceFormat.SampleRate != targetFormat.SampleRate
+                            || SourceVoiceFormat.ChannelLayout != channelLayoutStr
+                            || SourceVoiceFormat.BitsPerSample != targetFormat.BitsPerSample
+                            || SourceVoiceFormat.FloatingPoint != targetFormat.IsFloat)
+                        {
+                            var masterDetails = masteringVoice.VoiceDetails;
+                            SetVoiceFormats(
+                                new(targetFormat.SampleRate, channelLayoutStr, targetFormat.BitsPerSample, targetFormat.IsFloat),
+                                new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
+                        }
+                    },
+                    onRecreateSourceVoice: _ =>
+                    {
+                        var oldSource = sourceVoice;
+                        sourceVoice = null;
+                        if (oldSource != null)
+                        {
+                            try { oldSource.Stop(); } catch { }
+                            try { oldSource.FlushSourceBuffers(); } catch { }
+                            oldSource.Dispose();
+                        }
 
-                try
-                {
-                    masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : _Device.Id);
-                }
-                catch (Exception) // Win 7/8 compatibility issue https://social.msdn.microsoft.com/Forums/en-US/4989237b-814c-4a7a-8a35-00714d36b327/xaudio2-how-to-get-device-id-for-mastering-voice?forum=windowspro-audiodevelopment
-                {
-                    masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : (@"\\?\swd#mmdevapi#" + _Device.Id.ToLower() + @"#{e6327cad-dcec-4949-ae8a-991e976a79d2}"));
-                }
+                        var nextSource = xaudio2.CreateSourceVoice(targetWaveFormat, false);
+                        nextSource.Start();
 
-                sourceVoice = xaudio2.CreateSourceVoice(waveFormat, false);
-                sourceVoice.Start();
+                        sourceVoice        = nextSource;
+                        waveFormat         = targetWaveFormat;
+                        submittedSamples   = 0;
+                        sourceSampleRateTb = 1000 * 10000.0 / waveFormat.SampleRate;
+                        sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
 
-                var masterDetails = masteringVoice.VoiceDetails;
+                        var masterDetails = masteringVoice.VoiceDetails;
+                        if (CanInfo)
+                            player.Log.Info("Audio source voice recreated" +
+                            $"\r\nSource Voice: {waveFormat.SampleRate / 1000.0:g} kHz / {channelLayoutStr} / {waveFormat.BitsPerSample}-bit ({sampleFormatStr})");
 
-                if (CanInfo)
-                    player.Log.Info("Audio initialized" +
-                    $"\r\nMaster Voice: {masterDetails.InputSampleRate / 1000.0:g} kHz / {GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)} | {Device.Id}:{Device.Name}" +
-                    $"\r\nSource Voice: {waveFormat.SampleRate / 1000.0:g} kHz / {decoder.AudioDecoder.ChannelLayoutStr} / {waveFormat.BitsPerSample}-bit ({decoder.AudioDecoder.SampleFormat.ToString().ToLower()})");
-                
-                submittedSamples        = 0;
-                sourceSampleRateTb      = 1000 * 10000.0 / waveFormat.SampleRate;
-                masterSampleRateTb      = 1000 * 10000.0 / masterDetails.InputSampleRate;
-                masteringVoice.Volume   = Config.Audio.VolumeMax / 100.0f;
-                sourceVoice.Volume      = mute ? 0 : Math.Max(0, _Volume / 100.0f);
-                SetVoiceFormats(
-                    new(waveFormat.SampleRate, decoder.AudioDecoder.ChannelLayoutStr,
-                        waveFormat.BitsPerSample, waveFormat.GuidSubFormat == SubTypeIeeeFloat),
-                    new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
+                        SetVoiceFormats(
+                            new(waveFormat.SampleRate, channelLayoutStr, waveFormat.BitsPerSample, targetFormat.IsFloat),
+                            new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
+                    },
+                    onFullRebuild: (_, _) =>
+                    {
+                        Dispose();
+
+                        xaudio2 = XAudio2Create();
+                        if (xaudio2 == null)
+                        {
+                            Engine.Audio.Failed = true;
+                            throw new InvalidOperationException("XAudio2Create returned null");
+                        }
+
+                        try
+                        {
+                            masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : _Device.Id);
+                        }
+                        catch (Exception) // Win 7/8 compatibility issue https://social.msdn.microsoft.com/Forums/en-US/4989237b-814c-4a7a-8a35-00714d36b327/xaudio2-how-to-get-device-id-for-mastering-voice?forum=windowspro-audiodevelopment
+                        {
+                            masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : (@"\\?\swd#mmdevapi#" + _Device.Id.ToLower() + @"#{e6327cad-dcec-4949-ae8a-991e976a79d2}"));
+                        }
+
+                        waveFormat  = targetWaveFormat;
+                        sourceVoice = xaudio2.CreateSourceVoice(waveFormat, false);
+                        sourceVoice.Start();
+
+                        var masterDetails = masteringVoice.VoiceDetails;
+
+                        if (CanInfo)
+                            player.Log.Info("Audio initialized" +
+                            $"\r\nMaster Voice: {masterDetails.InputSampleRate / 1000.0:g} kHz / {GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)} | {Device.Id}:{Device.Name}" +
+                            $"\r\nSource Voice: {waveFormat.SampleRate / 1000.0:g} kHz / {channelLayoutStr} / {waveFormat.BitsPerSample}-bit ({sampleFormatStr})");
+
+                        submittedSamples      = 0;
+                        sourceSampleRateTb    = 1000 * 10000.0 / waveFormat.SampleRate;
+                        masterSampleRateTb    = 1000 * 10000.0 / masterDetails.InputSampleRate;
+                        masteringVoice.Volume = Config.Audio.VolumeMax / 100.0f;
+                        sourceVoice.Volume    = mute ? 0 : Math.Max(0, _Volume / 100.0f);
+                        SetVoiceFormats(
+                            new(waveFormat.SampleRate, channelLayoutStr,
+                                waveFormat.BitsPerSample, targetFormat.IsFloat),
+                            new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
+                    });
             }
             catch (Exception e)
             {
                 player.Log.Error($"Audio initialization failed ({e.Message})");
-                // The format callback runs on the decoder. Close it after that callback returns.
-                if (fromFormatChanged)
-                    Task.Run(() => { Enabled = false; });
-                else
-                    Enabled = false;
+                Dispose();
             }
         }
     }
@@ -356,6 +665,7 @@ public class Audio : NotifyPropertyChanged
     {
         lock (locker)
         {
+            voiceLifecycle.Reset();
             if (xaudio2 == null)
                 return;
 
@@ -386,12 +696,23 @@ public class Audio : NotifyPropertyChanged
         {
             try
             {
+                if (sourceVoice == null)
+                {
+                    EnsureInitializedFromDecoder();
+                    if (sourceVoice == null)
+                        return;
+                }
+
+                var audioDec = decoder?.AudioDecoder;
+                if (audioDec == null || audioDec.SampleBytes <= 0)
+                    return;
+
                 if (CanTrace)
                     player.Log.Trace($"[A] Presenting {TicksToTime(player.aFrame.Timestamp)}");
 
                 framesDisplayed++;
 
-                submittedSamples += (ulong) (aFrame.dataLen / decoder.AudioDecoder.SampleBytes);
+                submittedSamples += (ulong) (aFrame.dataLen / audioDec.SampleBytes);
                 SamplesAdded?.Invoke(this, aFrame);
 
                 audioBuffer.AudioDataPointer= aFrame.dataPtr;
@@ -460,14 +781,14 @@ public class Audio : NotifyPropertyChanged
 
     internal void Reset()
     {
-        streamIndex     = -1;
+        Volatile.Write(ref streamIndex, -1);
         codec           = null;
         bitRate         = 0;
         bits            = 0;
         channels        = 0;
         channelLayout   = null;
         sampleFormat    = null;
-        isOpened        = false;
+        Volatile.Write(ref isOpened, false);
 
         ClearBuffer();
         player.UIAdd(uiAction);
@@ -480,13 +801,13 @@ public class Audio : NotifyPropertyChanged
             return;
         }
 
-        streamIndex     = decoder.AudioStream.StreamIndex;
+        Volatile.Write(ref streamIndex, decoder.AudioStream.StreamIndex);
         codec           = decoder.AudioStream.Codec;
         bits            = decoder.AudioStream.Bits;
         channels        = decoder.AudioStream.Channels;
         channelLayout   = decoder.AudioStream.ChannelLayoutStr;
         sampleFormat    = decoder.AudioStream.SampleFormatStr;
-        isOpened        =!decoder.AudioDecoder.Disposed;
+        Volatile.Write(ref isOpened, decoder.AudioDecoder != null && !decoder.AudioDecoder.Disposed);
         sampleRate      = decoder.AudioStream.SampleRate;
 
         framesDisplayed = 0;
@@ -497,6 +818,10 @@ public class Audio : NotifyPropertyChanged
     
     internal void Enable()
     {
+        if (decoder == null || player.Status == Status.Stopped ||
+            (decoder.Playlist?.Selected == null && decoder.VideoDemuxer.Disposed && decoder.AudioDemuxer.Disposed))
+            return;
+
         bool wasPlaying = player.IsPlaying;
 
         decoder.OpenSuggestedAudio();
@@ -511,7 +836,8 @@ public class Audio : NotifyPropertyChanged
     }
     internal void Disable()
     {
-        if (!IsOpened)
+        if (!Volatile.Read(ref isOpened) && decoder?.AudioStream == null &&
+            (decoder?.AudioDecoder == null || decoder.AudioDecoder.Disposed))
             return;
 
         decoder.CloseAudio();
