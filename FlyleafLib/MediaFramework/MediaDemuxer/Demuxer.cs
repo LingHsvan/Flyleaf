@@ -136,6 +136,10 @@ public unsafe partial class Demuxer : RunThreadBase
     bool                    analyzed;
     long                    lastVideoPacketPts      = NoTs; // Currently used to fix Data pts
     long                    lastSeekTime;                   // To set CurTime while no packets are available
+    DemuxerPtsDiscontinuityGuard
+                            videoPtsGuard;
+    DemuxerPtsDiscontinuityGuard
+                            audioPtsGuard;
 
     public object           lockFmtCtx              = new();
     internal bool           allowReadInterrupts;
@@ -271,6 +275,8 @@ public unsafe partial class Demuxer : RunThreadBase
                 curReverseStartPts  = NoTs;
                 lastSeekTime        = 0;
                 ReadFailure         = null;
+                videoPtsGuard.Reset();
+                audioPtsGuard.Reset();
 
                 ResetHLSLive();
                 
@@ -344,6 +350,8 @@ public unsafe partial class Demuxer : RunThreadBase
 
             Disposed = false;
             Status   = Status.Opening;
+            videoPtsGuard.Reset();
+            audioPtsGuard.Reset();
 
             // Allocate / Prepare Format Context
             fmtCtx = avformat_alloc_context();
@@ -1120,7 +1128,11 @@ public unsafe partial class Demuxer : RunThreadBase
                 }
 
                 if (ret >= 0)
+                {
                     ReadFailure = null;
+                    videoPtsGuard.OnSeek(ticks);
+                    audioPtsGuard.OnSeek(ticks);
+                }
             }
 
             return ret; // >= 0 for success
@@ -1140,18 +1152,131 @@ public unsafe partial class Demuxer : RunThreadBase
 
     internal int ReadFrame(AVPacket* target, CancellationToken cancellationToken = default)
     {
-        Interrupter.ReadRequest(cancellationToken);
-        if (cancellationToken.IsCancellationRequested)
-            return AVERROR_EXIT;
+        const int maxAttempts = 3;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            Interrupter.ReadRequest(cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+                return AVERROR_EXIT;
 
-        int ret = av_read_frame(fmtCtx, target);
+            int ret = av_read_frame(fmtCtx, target);
+            if (Interrupter.Interrupted != 0 || cancellationToken.IsCancellationRequested)
+                return AVERROR_EXIT;
+
+            if (ret != 0)
+                return ret;
+
+            if (ReadFailure != null)
+                ReadFailure = null;
+
+            if (!IsLive && !IsHLSLive && !IsReversePlayback && attempt < maxAttempts - 1 &&
+                TryRecoverFragmentDiscontinuityLocked(target, cancellationToken, out int seekRet))
+            {
+                if (seekRet != 0)
+                    return seekRet;
+                continue;
+            }
+
+            return 0;
+        }
+
+        return AVERROR_EAGAIN;
+    }
+
+    bool TryRecoverFragmentDiscontinuityLocked(AVPacket* target, CancellationToken cancellationToken, out int seekRet)
+    {
+        seekRet = 0;
+        if (target == null || fmtCtx == null)
+            return false;
+
+        bool isVideo = VideoStream != null;
+        bool isAudioOnly = !isVideo && AudioStream != null;
+        if (!isVideo && !isAudioOnly)
+            return false;
+
+        StreamBase stream = isVideo ? VideoStream : AudioStream;
+        if (target->stream_index != stream.StreamIndex)
+            return false;
+
+        long rawTs = target->pts != NoTs ? target->pts : target->dts;
+        if (rawTs == NoTs)
+            return false;
+
+        long packetPtsTicks = (long)(rawTs * stream.Timebase);
+        long durationTicks = target->duration > 0 ? (long)(target->duration * stream.Timebase) : 0;
+        long fallbackDurationTicks = isVideo
+            ? (VideoStream.FrameDuration > 0 ? VideoStream.FrameDuration : 40L * 10_000)
+            : 21L * 10_000;
+
+        ref DemuxerPtsDiscontinuityGuard guard = ref isVideo ? ref videoPtsGuard : ref audioPtsGuard;
+        var decision = guard.Evaluate(packetPtsTicks, durationTicks, IsLive || IsHLSLive, fallbackDurationTicks);
+        if (decision.Action == DemuxerPtsDiscontinuityAction.Accept)
+            return false;
+
+        if (fmtCtx->pb != null)
+        {
+            fmtCtx->pb->eof_reached = 0;
+            if (fmtCtx->pb->error == AVERROR_EXIT)
+                fmtCtx->pb->error = 0;
+        }
+
+        long seekTicks = decision.SeekTargetTicks;
+        if (decision.Action == DemuxerPtsDiscontinuityAction.RecoverSeek && Duration > 0)
+        {
+            long maxTicks = StartTime + Duration - 10_000;
+            if (maxTicks > decision.ExpectedNextPtsTicks && seekTicks > maxTicks)
+                seekTicks = maxTicks;
+        }
+
+        var avStream = fmtCtx->streams[stream.StreamIndex];
+        long ts = av_rescale_q(seekTicks / 10, TIME_BASE_Q, avStream->time_base);
+        // RecoverSeek must use SeekFlags.Backward with the +50ms offset so mov_seek_fragment loads the
+        // unindexed fragment (<= target) and mov_seek_stream lands on its opening keyframe instead of
+        // skipping past it to the previously indexed high-water fragment.
+        SeekFlags flags = decision.Action == DemuxerPtsDiscontinuityAction.RecoverSeek
+            ? SeekFlags.Backward
+            : SeekFlags.None;
+
+        Interrupter.SeekRequest(cancellationToken);
+        int sret = av_seek_frame(fmtCtx, stream.StreamIndex, ts, flags);
         if (Interrupter.Interrupted != 0 || cancellationToken.IsCancellationRequested)
-            return AVERROR_EXIT;
+        {
+            av_packet_unref(target);
+            seekRet = AVERROR_EXIT;
+            return true;
+        }
 
-        if (ret >= 0 && ReadFailure != null)
-            ReadFailure = null;
+        if (sret < 0)
+        {
+            if (CanWarn)
+                Log.Warn($"[PtsGuard] {decision.Action} failed at {TicksToTime(seekTicks)} ({sret}); accepting packet at {TicksToTime(packetPtsTicks)}");
+            guard.AcceptAfterRecoveryFailure(packetPtsTicks, durationTicks);
+            return false;
+        }
 
-        return ret;
+        if (decision.Action == DemuxerPtsDiscontinuityAction.RecoverSeek && isAudioOnly)
+        {
+            long exactTs = av_rescale_q(decision.ExactBoundaryTicks / 10, TIME_BASE_Q, avStream->time_base);
+            int exactRet = av_seek_frame(fmtCtx, stream.StreamIndex, exactTs, SeekFlags.None);
+            if (Interrupter.Interrupted != 0 || cancellationToken.IsCancellationRequested)
+            {
+                av_packet_unref(target);
+                seekRet = AVERROR_EXIT;
+                return true;
+            }
+            if (exactRet < 0 && CanDebug)
+                Log.Debug($"[PtsGuard] Audio exact boundary seek failed ({exactRet}) at {TicksToTime(decision.ExactBoundaryTicks)}");
+        }
+
+        if (isVideo && AudioStream != null)
+            audioPtsGuard.OnAnchorReset();
+
+        if (CanWarn)
+            Log.Warn($"[PtsGuard] {decision.Action}: jumped {TicksToTime(decision.ExpectedNextPtsTicks)} -> {TicksToTime(packetPtsTicks)}, sought {TicksToTime(seekTicks)} (hw={TicksToTime(guard.HighWaterPtsTicks)})");
+
+        av_packet_unref(target);
+        seekRet = 0;
+        return true;
     }
 
     // Called with lockFmtCtx held before resuming after an interrupted request.
@@ -1596,6 +1721,7 @@ public unsafe partial class Demuxer : RunThreadBase
             {
                 case MediaType.Audio:
                     AudioStream = (AudioStream) stream;
+                    audioPtsGuard.Reset();
                     if (VideoStream == null)
                     {
                         if (AudioStream.HLSPlaylist != null)
@@ -1615,6 +1741,7 @@ public unsafe partial class Demuxer : RunThreadBase
 
                 case MediaType.Video:
                     VideoStream = (VideoStream) stream;
+                    videoPtsGuard.Reset();
                     VideoPackets.frameDuration = VideoStream.FrameDuration > 0 ? VideoStream.FrameDuration : 30 * 1000 * 10000;
                     if (VideoStream.HLSPlaylist != null)
                     {
@@ -1672,6 +1799,7 @@ public unsafe partial class Demuxer : RunThreadBase
             {
                 case MediaType.Audio:
                     AudioStream = null;
+                    audioPtsGuard.Reset();
                     if (VideoStream != null)
                     {
                         if (VideoStream.HLSPlaylist != null)
@@ -1693,6 +1821,7 @@ public unsafe partial class Demuxer : RunThreadBase
 
                 case MediaType.Video:
                     VideoStream = null;
+                    videoPtsGuard.Reset();
                     if (AudioStream != null)
                     {
                         if (AudioStream.HLSPlaylist != null)
