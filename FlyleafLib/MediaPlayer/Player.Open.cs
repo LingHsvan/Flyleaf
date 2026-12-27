@@ -584,6 +584,9 @@ unsafe partial class Player
                     isAudioSwitch = false;
                 }
 
+                // Clear any prior fMP4 boundary gap suppression so the newly opened external track starts fresh.
+                audioGapGuard.Reset();
+
                 if (ShouldStartAudioScreamerAfterOpen(
                         status,
                         requiresBuffering,
