@@ -53,8 +53,34 @@ public sealed class AudioVoiceLifecycle
     /// <summary>Gets the PCM format configured on the active source voice.</summary>
     public AudioPcmFormatSpec ActiveFormat { get; private set; }
 
+    /// <summary>Gets whether the last voice initialization attempt failed and is latched for backoff.</summary>
+    public bool HasFailedInitialization { get; private set; }
+
+    /// <summary>Gets the normalized device identifier associated with the latched initialization failure.</summary>
+    public string FailedDeviceId { get; private set; } = string.Empty;
+
+    /// <summary>Gets the PCM format associated with the latched initialization failure.</summary>
+    public AudioPcmFormatSpec FailedFormat { get; private set; }
+
     /// <summary>Gets whether both the engine and source voice are ready with a valid format.</summary>
     public bool IsDeviceReady => HasEngine && HasSourceVoice && ActiveFormat.IsValid;
+
+    /// <summary>
+    /// Returns true when initialization already failed for the same normalized device identifier and PCM format.
+    /// </summary>
+    public bool IsInitializationFailedFor(string requestedDeviceId, AudioPcmFormatSpec format)
+        => HasFailedInitialization
+           && format.IsValid
+           && FailedFormat == format
+           && string.Equals(FailedDeviceId, requestedDeviceId ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Clears the latched initialization failure so subsequent initialization attempts may proceed.</summary>
+    public void ClearFailureLatch()
+    {
+        HasFailedInitialization = false;
+        FailedDeviceId = string.Empty;
+        FailedFormat = default;
+    }
 
     /// <summary>
     /// Returns true when initialization should proceed. Format-change callbacks from an active decoder are allowed
@@ -142,18 +168,22 @@ public sealed class AudioVoiceLifecycle
             HasSourceVoice = true;
             ActiveDeviceId = normalizedDevice;
             ActiveFormat = targetFormat;
+            ClearFailureLatch();
             return plan;
         }
         catch
         {
-            Reset();
+            ResetActiveState();
+            HasFailedInitialization = true;
+            FailedDeviceId = normalizedDevice;
+            FailedFormat = targetFormat;
             throw;
         }
     }
 
     /// <summary>
     /// Ensures XAudio2 is initialized from the active decoder if <paramref name="isOpened"/> and <paramref name="enabled"/>
-    /// are true while the device is not yet ready.
+    /// are true while the device is not yet ready and initialization is not latched as failed for the same device and format.
     /// </summary>
     public AudioVoiceInitPlan EnsureInitializedFromDecoder(
         bool isOpened,
@@ -168,6 +198,11 @@ public sealed class AudioVoiceLifecycle
         if (!isOpened || !enabled || IsDeviceReady || !decoderActive || !decoderFormat.IsValid)
             return AudioVoiceInitPlan.Skip;
 
+        if (IsInitializationFailedFor(requestedDeviceId, decoderFormat))
+            return AudioVoiceInitPlan.Skip;
+
+        ClearFailureLatch();
+
         return Initialize(
             isOpened: true,
             fromFormatChanged: true,
@@ -180,13 +215,20 @@ public sealed class AudioVoiceLifecycle
             onFullRebuild: onFullRebuild);
     }
 
-    /// <summary>Clears active engine, voice, device, and format tracking state.</summary>
-    public void Reset()
+    /// <summary>Clears active engine, voice, device, and format tracking state without clearing the failure latch.</summary>
+    internal void ResetActiveState()
     {
         HasEngine = false;
         HasSourceVoice = false;
         ActiveDeviceId = string.Empty;
         ActiveFormat = default;
+    }
+
+    /// <summary>Clears active engine, voice, device, format, and failure-latch tracking state.</summary>
+    public void Reset()
+    {
+        ResetActiveState();
+        ClearFailureLatch();
     }
 }
 
@@ -388,7 +430,12 @@ public class Audio : NotifyPropertyChanged
             _Device = value ?? Engine.Audio.DefaultDevice;
             RaiseUI(nameof(Device));
 
-            Task.Run(() => Initialize(false)); // TBR: might cause deadlock in UI #693
+            Task.Run(() =>
+            {
+                lock (locker)
+                    voiceLifecycle.ClearFailureLatch();
+                Initialize(false);
+            }); // TBR: might cause deadlock in UI #693
         }
     }
     internal AudioEngine.AudioEndpoint _Device = Engine.Audio.DefaultDevice;
@@ -479,6 +526,18 @@ public class Audio : NotifyPropertyChanged
         Volume = Config.Audio.VolumeMax / 2;
     }
 
+    string GetRequestedDeviceId()
+        => _Device == Engine.Audio.DefaultDevice ? string.Empty : (_Device?.Id ?? string.Empty);
+
+    static AudioPcmFormatSpec BuildDecoderFormatSpec(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder audioDec)
+    {
+        int bits = av_get_bytes_per_sample(audioDec.SampleFormat) * 8;
+        int channels = audioDec.ChannelLayout.nb_channels;
+        int mask = (int)audioDec.ChannelLayout.u.mask;
+        bool isFloat = audioDec.SampleFormat == AVSampleFormat.Flt;
+        return new(audioDec.SampleRate, bits, channels, mask, isFloat);
+    }
+
     /// <summary>Ensures the audio output engine and source voice are initialized from the active decoder if not yet ready.</summary>
     public void EnsureInitializedFromDecoder()
     {
@@ -494,11 +553,19 @@ public class Audio : NotifyPropertyChanged
             if (audioDec.SampleRate <= 0 || audioDec.ChannelLayout.nb_channels <= 0 || audioDec.SampleFormat == AVSampleFormat.None)
                 return;
 
-            Initialize(fromFormatChanged: true);
+            var decoderFormat = BuildDecoderFormatSpec(audioDec);
+            string requestedDeviceId = GetRequestedDeviceId();
+            if (!decoderFormat.IsValid || voiceLifecycle.IsInitializationFailedFor(requestedDeviceId, decoderFormat))
+                return;
+
+            InitializeCore(fromFormatChanged: true, fromDecoderRecovery: true);
         }
     }
 
     internal void Initialize(bool fromFormatChanged = false)
+        => InitializeCore(fromFormatChanged, fromDecoderRecovery: false);
+
+    void InitializeCore(bool fromFormatChanged, bool fromDecoderRecovery)
     {
         lock (locker)
         {
@@ -523,11 +590,7 @@ public class Audio : NotifyPropertyChanged
                 if (!decoderActive)
                     return;
 
-                int bits = av_get_bytes_per_sample(audioDec.SampleFormat) * 8;
-                int channels = audioDec.ChannelLayout.nb_channels;
-                int mask = (int)audioDec.ChannelLayout.u.mask;
-                bool isFloat = audioDec.SampleFormat == AVSampleFormat.Flt;
-                targetFormat = new(audioDec.SampleRate, bits, channels, mask, isFloat);
+                targetFormat = BuildDecoderFormatSpec(audioDec);
                 targetWaveFormat = new(targetFormat.SampleRate, targetFormat.BitsPerSample, targetFormat.Channels)
                 {
                     ChannelMask     = targetFormat.ChannelMask,
@@ -555,117 +618,143 @@ public class Audio : NotifyPropertyChanged
                 return;
             }
 
-            string requestedDeviceId = _Device == Engine.Audio.DefaultDevice ? string.Empty : (_Device?.Id ?? string.Empty);
+            string requestedDeviceId = GetRequestedDeviceId();
+
+            void OnReuseAll()
+            {
+                ClearBuffer();
+                if (sourceVoice != null)
+                    sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
+                if (SourceVoiceFormat == null
+                    || SourceVoiceFormat.SampleRate != targetFormat.SampleRate
+                    || SourceVoiceFormat.ChannelLayout != channelLayoutStr
+                    || SourceVoiceFormat.BitsPerSample != targetFormat.BitsPerSample
+                    || SourceVoiceFormat.FloatingPoint != targetFormat.IsFloat)
+                {
+                    var masterDetails = masteringVoice.VoiceDetails;
+                    SetVoiceFormats(
+                        new(targetFormat.SampleRate, channelLayoutStr, targetFormat.BitsPerSample, targetFormat.IsFloat),
+                        new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
+                }
+            }
+
+            void OnRecreateSourceVoice(AudioPcmFormatSpec _)
+            {
+                var oldSource = sourceVoice;
+                sourceVoice = null;
+                if (oldSource != null)
+                {
+                    try { oldSource.Stop(); } catch { }
+                    try { oldSource.FlushSourceBuffers(); } catch { }
+                    oldSource.Dispose();
+                }
+
+                var nextSource = xaudio2.CreateSourceVoice(targetWaveFormat, false);
+                nextSource.Start();
+
+                sourceVoice        = nextSource;
+                waveFormat         = targetWaveFormat;
+                submittedSamples   = 0;
+                sourceSampleRateTb = 1000 * 10000.0 / waveFormat.SampleRate;
+                sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
+
+                var masterDetails = masteringVoice.VoiceDetails;
+                if (CanInfo)
+                    player.Log.Info("Audio source voice recreated" +
+                    $"\r\nSource Voice: {waveFormat.SampleRate / 1000.0:g} kHz / {channelLayoutStr} / {waveFormat.BitsPerSample}-bit ({sampleFormatStr})");
+
+                SetVoiceFormats(
+                    new(waveFormat.SampleRate, channelLayoutStr, waveFormat.BitsPerSample, targetFormat.IsFloat),
+                    new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
+            }
+
+            void OnFullRebuild(string _, AudioPcmFormatSpec __)
+            {
+                DisposeCore(clearFailureLatch: false);
+
+                xaudio2 = XAudio2Create();
+                if (xaudio2 == null)
+                {
+                    Engine.Audio.Failed = true;
+                    throw new InvalidOperationException("XAudio2Create returned null");
+                }
+
+                try
+                {
+                    masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : _Device.Id);
+                }
+                catch (Exception) // Win 7/8 compatibility issue https://social.msdn.microsoft.com/Forums/en-US/4989237b-814c-4a7a-8a35-00714d36b327/xaudio2-how-to-get-device-id-for-mastering-voice?forum=windowspro-audiodevelopment
+                {
+                    masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : (@"\\?\swd#mmdevapi#" + _Device.Id.ToLower() + @"#{e6327cad-dcec-4949-ae8a-991e976a79d2}"));
+                }
+
+                waveFormat  = targetWaveFormat;
+                sourceVoice = xaudio2.CreateSourceVoice(waveFormat, false);
+                sourceVoice.Start();
+
+                var masterDetails = masteringVoice.VoiceDetails;
+
+                if (CanInfo)
+                    player.Log.Info("Audio initialized" +
+                    $"\r\nMaster Voice: {masterDetails.InputSampleRate / 1000.0:g} kHz / {GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)} | {Device.Id}:{Device.Name}" +
+                    $"\r\nSource Voice: {waveFormat.SampleRate / 1000.0:g} kHz / {channelLayoutStr} / {waveFormat.BitsPerSample}-bit ({sampleFormatStr})");
+
+                submittedSamples      = 0;
+                sourceSampleRateTb    = 1000 * 10000.0 / waveFormat.SampleRate;
+                masterSampleRateTb    = 1000 * 10000.0 / masterDetails.InputSampleRate;
+                masteringVoice.Volume = Config.Audio.VolumeMax / 100.0f;
+                sourceVoice.Volume    = mute ? 0 : Math.Max(0, _Volume / 100.0f);
+                SetVoiceFormats(
+                    new(waveFormat.SampleRate, channelLayoutStr,
+                        waveFormat.BitsPerSample, targetFormat.IsFloat),
+                    new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
+            }
 
             try
             {
-                voiceLifecycle.Initialize(
-                    isOpened: Volatile.Read(ref isOpened),
-                    fromFormatChanged: fromFormatChanged,
-                    decoderActive: decoderActive,
-                    targetFormat: targetFormat,
-                    requestedDeviceId: requestedDeviceId,
-                    forceFullRebuild: false,
-                    onReuseAll: () =>
-                    {
-                        ClearBuffer();
-                        if (sourceVoice != null)
-                            sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
-                        if (SourceVoiceFormat == null
-                            || SourceVoiceFormat.SampleRate != targetFormat.SampleRate
-                            || SourceVoiceFormat.ChannelLayout != channelLayoutStr
-                            || SourceVoiceFormat.BitsPerSample != targetFormat.BitsPerSample
-                            || SourceVoiceFormat.FloatingPoint != targetFormat.IsFloat)
-                        {
-                            var masterDetails = masteringVoice.VoiceDetails;
-                            SetVoiceFormats(
-                                new(targetFormat.SampleRate, channelLayoutStr, targetFormat.BitsPerSample, targetFormat.IsFloat),
-                                new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
-                        }
-                    },
-                    onRecreateSourceVoice: _ =>
-                    {
-                        var oldSource = sourceVoice;
-                        sourceVoice = null;
-                        if (oldSource != null)
-                        {
-                            try { oldSource.Stop(); } catch { }
-                            try { oldSource.FlushSourceBuffers(); } catch { }
-                            oldSource.Dispose();
-                        }
-
-                        var nextSource = xaudio2.CreateSourceVoice(targetWaveFormat, false);
-                        nextSource.Start();
-
-                        sourceVoice        = nextSource;
-                        waveFormat         = targetWaveFormat;
-                        submittedSamples   = 0;
-                        sourceSampleRateTb = 1000 * 10000.0 / waveFormat.SampleRate;
-                        sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
-
-                        var masterDetails = masteringVoice.VoiceDetails;
-                        if (CanInfo)
-                            player.Log.Info("Audio source voice recreated" +
-                            $"\r\nSource Voice: {waveFormat.SampleRate / 1000.0:g} kHz / {channelLayoutStr} / {waveFormat.BitsPerSample}-bit ({sampleFormatStr})");
-
-                        SetVoiceFormats(
-                            new(waveFormat.SampleRate, channelLayoutStr, waveFormat.BitsPerSample, targetFormat.IsFloat),
-                            new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
-                    },
-                    onFullRebuild: (_, _) =>
-                    {
-                        Dispose();
-
-                        xaudio2 = XAudio2Create();
-                        if (xaudio2 == null)
-                        {
-                            Engine.Audio.Failed = true;
-                            throw new InvalidOperationException("XAudio2Create returned null");
-                        }
-
-                        try
-                        {
-                            masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : _Device.Id);
-                        }
-                        catch (Exception) // Win 7/8 compatibility issue https://social.msdn.microsoft.com/Forums/en-US/4989237b-814c-4a7a-8a35-00714d36b327/xaudio2-how-to-get-device-id-for-mastering-voice?forum=windowspro-audiodevelopment
-                        {
-                            masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : (@"\\?\swd#mmdevapi#" + _Device.Id.ToLower() + @"#{e6327cad-dcec-4949-ae8a-991e976a79d2}"));
-                        }
-
-                        waveFormat  = targetWaveFormat;
-                        sourceVoice = xaudio2.CreateSourceVoice(waveFormat, false);
-                        sourceVoice.Start();
-
-                        var masterDetails = masteringVoice.VoiceDetails;
-
-                        if (CanInfo)
-                            player.Log.Info("Audio initialized" +
-                            $"\r\nMaster Voice: {masterDetails.InputSampleRate / 1000.0:g} kHz / {GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)} | {Device.Id}:{Device.Name}" +
-                            $"\r\nSource Voice: {waveFormat.SampleRate / 1000.0:g} kHz / {channelLayoutStr} / {waveFormat.BitsPerSample}-bit ({sampleFormatStr})");
-
-                        submittedSamples      = 0;
-                        sourceSampleRateTb    = 1000 * 10000.0 / waveFormat.SampleRate;
-                        masterSampleRateTb    = 1000 * 10000.0 / masterDetails.InputSampleRate;
-                        masteringVoice.Volume = Config.Audio.VolumeMax / 100.0f;
-                        sourceVoice.Volume    = mute ? 0 : Math.Max(0, _Volume / 100.0f);
-                        SetVoiceFormats(
-                            new(waveFormat.SampleRate, channelLayoutStr,
-                                waveFormat.BitsPerSample, targetFormat.IsFloat),
-                            new((int)masterDetails.InputSampleRate, GetChannelLayoutStr((ulong)masteringVoice.ChannelMask)));
-                    });
+                if (fromDecoderRecovery)
+                {
+                    voiceLifecycle.EnsureInitializedFromDecoder(
+                        isOpened: IsOpenedRealtime,
+                        enabled: Enabled,
+                        decoderActive: decoderActive,
+                        decoderFormat: targetFormat,
+                        requestedDeviceId: requestedDeviceId,
+                        onReuseAll: OnReuseAll,
+                        onRecreateSourceVoice: OnRecreateSourceVoice,
+                        onFullRebuild: OnFullRebuild);
+                }
+                else
+                {
+                    voiceLifecycle.Initialize(
+                        isOpened: Volatile.Read(ref isOpened),
+                        fromFormatChanged: fromFormatChanged,
+                        decoderActive: decoderActive,
+                        targetFormat: targetFormat,
+                        requestedDeviceId: requestedDeviceId,
+                        forceFullRebuild: false,
+                        onReuseAll: OnReuseAll,
+                        onRecreateSourceVoice: OnRecreateSourceVoice,
+                        onFullRebuild: OnFullRebuild);
+                }
             }
             catch (Exception e)
             {
                 player.Log.Error($"Audio initialization failed ({e.Message})");
-                Dispose();
+                DisposeCore(clearFailureLatch: false);
             }
         }
     }
-    internal void Dispose()
+    internal void Dispose() => DisposeCore(clearFailureLatch: true);
+
+    void DisposeCore(bool clearFailureLatch)
     {
         lock (locker)
         {
-            voiceLifecycle.Reset();
+            if (clearFailureLatch)
+                voiceLifecycle.Reset();
+            else
+                voiceLifecycle.ResetActiveState();
             if (xaudio2 == null)
                 return;
 
@@ -790,6 +879,8 @@ public class Audio : NotifyPropertyChanged
         sampleFormat    = null;
         Volatile.Write(ref isOpened, false);
 
+        lock (locker)
+            voiceLifecycle.ClearFailureLatch();
         ClearBuffer();
         player.UIAdd(uiAction);
     }
@@ -800,6 +891,9 @@ public class Audio : NotifyPropertyChanged
             Reset();
             return;
         }
+
+        lock (locker)
+            voiceLifecycle.ClearFailureLatch();
 
         Volatile.Write(ref streamIndex, decoder.AudioStream.StreamIndex);
         codec           = decoder.AudioStream.Codec;
@@ -818,6 +912,9 @@ public class Audio : NotifyPropertyChanged
     
     internal void Enable()
     {
+        lock (locker)
+            voiceLifecycle.ClearFailureLatch();
+
         if (decoder == null || player.Status == Status.Stopped ||
             (decoder.Playlist?.Selected == null && decoder.VideoDemuxer.Disposed && decoder.AudioDemuxer.Disposed))
             return;
