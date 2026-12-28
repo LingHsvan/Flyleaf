@@ -153,6 +153,13 @@ public unsafe partial class AudioDecoder : DecoderBase
     /// <summary>Raised when the audio decoder flushes queued packets (e.g., on seek).</summary>
     public event Action RawPacketFlushed;
 
+    /// <summary>Raised when the audio decoder finishes draining at end-of-stream while a raw packet tap is attached.</summary>
+    public event Action RawPacketEndOfStream;
+
+    /// <summary>Determines whether <see cref="RawPacketEndOfStream"/> should be raised upon exiting the decode loop.</summary>
+    public static bool ShouldRaiseRawPacketEndOfStream(Status status, bool hasRawPacketTap)
+        => status == Status.Ended && hasRawPacketTap;
+
     readonly object lockRawBackpressure = new();
     CancellationTokenSource rawBackpressureCts;
 
@@ -563,6 +570,11 @@ public unsafe partial class AudioDecoder : DecoderBase
         if (isRecording) { StopRecording(); recCompleted(MediaType.Audio); }
 
         if (Status == Status.Draining) Status = Status.Ended;
+
+        if (ShouldRaiseRawPacketEndOfStream(Status, RawPacketTap != null))
+        {
+            try { RawPacketEndOfStream?.Invoke(); } catch { }
+        }
     }
     
     Queue<byte[]> cBufHistory = [];
