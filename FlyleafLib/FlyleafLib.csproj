@@ -52,6 +52,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="BiliDesk.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="..\Images\Flyleaf.png">
       <Pack>True</Pack>
       <PackagePath></PackagePath>

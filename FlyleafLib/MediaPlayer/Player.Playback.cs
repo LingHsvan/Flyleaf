@@ -395,6 +395,27 @@ partial class Player
         }
     }
 
+    /// <summary>
+    /// Computes the demuxer seek target (in milliseconds) for an accurate seek.
+    /// Containers with exact keyframe indexes (MP4/MOV/fMP4, Matroska/WebM) seek directly to
+    /// <paramref name="targetMs"/> instead of backing off an extra 3000ms GOP; other containers
+    /// (e.g. MPEG-TS) keep the 3000ms safety backoff.
+    /// </summary>
+    internal static int ResolveAccurateSeekDemuxTargetMs(int targetMs, string demuxerName)
+    {
+        if (targetMs <= 0)
+            return 0;
+
+        if (!string.IsNullOrEmpty(demuxerName) &&
+            (demuxerName.Contains("mp4", StringComparison.OrdinalIgnoreCase) ||
+             demuxerName.Contains("mov", StringComparison.OrdinalIgnoreCase) ||
+             demuxerName.Contains("matroska", StringComparison.OrdinalIgnoreCase) ||
+             demuxerName.Contains("webm", StringComparison.OrdinalIgnoreCase)))
+            return targetMs;
+
+        return Math.Max(0, targetMs - 3000);
+    }
+
     void PausedSeekTask()
     {
         int ret;
@@ -464,7 +485,10 @@ partial class Player
                         decoder.PauseDecoders();
                         ret = ExecuteSeek(seekData, token =>
                         {
-                            int result = decoder.Seek(seekData.accurate ? Math.Max(0, seekData.ms - 3000) : seekData.ms,
+                            int seekTargetMs = seekData.accurate
+                                ? ResolveAccurateSeekDemuxTargetMs(seekData.ms, VideoDemuxer?.Name)
+                                : seekData.ms;
+                            int result = decoder.Seek(seekTargetMs,
                                 seekData.forward, token, !seekData.accurate, out readFailure);
                             if (result < 0 || !CanPlay)
                                 return result < 0 ? result : AVERROR_EXIT;

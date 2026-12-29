@@ -539,7 +539,10 @@ unsafe partial class Player
                         audioGapGuard.Reset();
                         seekResult = ExecuteSeek(seekData, token =>
                         {
-                            int result = decoder.Seek(seekData.accurate ? Math.Max(0, seekData.ms - 3000) : seekData.ms,
+                            int seekTargetMs = seekData.accurate
+                                ? ResolveAccurateSeekDemuxTargetMs(seekData.ms, VideoDemuxer?.Name)
+                                : seekData.ms;
+                            int result = decoder.Seek(seekTargetMs,
                                 seekData.forward, token, !seekData.accurate, out readFailure);
                             return result >= 0 && seekData.accurate
                                 ? decoder.GetVideoFrame(seekData.ms * (long)10000, token, out readFailure)
