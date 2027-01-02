@@ -147,7 +147,8 @@ public unsafe partial class AudioDecoder : DecoderBase
     {
         CancelRawBackpressureWait();
         Interlocked.Increment(ref rawFlushEpoch);
-        FreePendingRawPacket();
+        lock (lockCodecCtx)
+            FreePendingRawPacket();
         recordingMaxFrames = -1;
         DisposeFrames();
         DisposeFilters();
@@ -225,6 +226,50 @@ public unsafe partial class AudioDecoder : DecoderBase
         if (status != Status.Running && status != Status.QueueFull)
             CancelRawBackpressureWait();
     }
+
+    /// <summary>Decision after reacquiring <c>lockCodecCtx</c> following a raw-tap video resync wait.</summary>
+    public enum ResyncWaitOutcome
+    {
+        /// <summary>Continue processing the packet with the raw packet tap.</summary>
+        Proceed,
+
+        /// <summary>Drop the packet because a flush, stop, dispose, stream close, or tap detach occurred.</summary>
+        DropStaleOrStopped,
+
+        /// <summary>Park the packet as <c>pendingRawPacket</c> while paused so resuming never loses audio.</summary>
+        ParkPendingRawPacket,
+    }
+
+    /// <summary>Evaluates post-wait state for raw-tap packets without falling through into software decoding.</summary>
+    public static ResyncWaitOutcome EvaluateRawTapPostWait(
+        int flushEpochBefore,
+        int flushEpochAfter,
+        Status status,
+        bool disposed,
+        bool hasAudioStream,
+        bool hasRawPacketTap)
+    {
+        if (flushEpochAfter != flushEpochBefore || disposed || !hasAudioStream || !hasRawPacketTap)
+            return ResyncWaitOutcome.DropStaleOrStopped;
+        if (status == Status.Stopped || status == Status.Stopping)
+            return ResyncWaitOutcome.DropStaleOrStopped;
+        if (status == Status.Pausing || status == Status.Paused)
+            return ResyncWaitOutcome.ParkPendingRawPacket;
+        return ResyncWaitOutcome.Proceed;
+    }
+
+    /// <summary>Returns whether a decoded audio frame remains valid after releasing and reacquiring <c>lockCodecCtx</c>.</summary>
+    public static bool ShouldContinueDecodedFrameAfterResyncWait(
+        int flushEpochBefore,
+        int flushEpochAfter,
+        Status status,
+        bool disposed,
+        bool hasAudioStream)
+        => flushEpochAfter == flushEpochBefore
+           && !disposed
+           && hasAudioStream
+           && status != Status.Stopped
+           && status != Status.Stopping;
 
     AVPacket* pendingRawPacket;
     bool hasPendingRawPacket;
@@ -441,6 +486,10 @@ public unsafe partial class AudioDecoder : DecoderBase
                 if (packet == null)
                     continue;
 
+                // Never fall through into avcodec_send_packet for a packet parked for RawPacketTap if the tap was detached.
+                if (replayedPending && RawPacketTap == null)
+                    continue;
+
                 if (isRecording && !replayedPending)
                 {
                     if (!recGotKeyframe && VideoDecoder.StartRecordTime != AV_NOPTS_VALUE && (long)(packet->pts * AudioStream.Timebase) - demuxer.StartTime > VideoDecoder.StartRecordTime)
@@ -459,20 +508,24 @@ public unsafe partial class AudioDecoder : DecoderBase
                         if (explicitTarget == AV_NOPTS_VALUE)
                         {
                             Monitor.Exit(lockCodecCtx);
-                            while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired && Volatile.Read(ref seekTargetTime) == AV_NOPTS_VALUE)
+                            while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired && Volatile.Read(ref seekTargetTime) == AV_NOPTS_VALUE && RawPacketTap != null)
                                 Thread.Sleep(10);
                             Monitor.Enter(lockCodecCtx);
                         }
 
-                        // Flush occurred while waiting: drop the stale pre-flush packet in finally.
-                        if (Volatile.Read(ref rawFlushEpoch) != flushEpochBeforeWait)
-                            continue;
+                        var postWaitOutcome = EvaluateRawTapPostWait(
+                            flushEpochBeforeWait,
+                            Volatile.Read(ref rawFlushEpoch),
+                            Status,
+                            Disposed,
+                            AudioStream != null,
+                            RawPacketTap != null);
 
-                        if (Status == Status.Stopped || Status == Status.Stopping)
+                        if (postWaitOutcome == ResyncWaitOutcome.DropStaleOrStopped)
                             continue;
 
                         // Keep the dequeued raw packet across transient pauses so resuming never drops audio.
-                        if (Status == Status.Pausing || Status == Status.Paused)
+                        if (postWaitOutcome == ResyncWaitOutcome.ParkPendingRawPacket)
                         {
                             FreePendingRawPacket();
                             pendingRawPacket = packet;
@@ -501,7 +554,9 @@ public unsafe partial class AudioDecoder : DecoderBase
                         }
                     }
 
-                    if (RawPacketTap is { } tap)
+                    if (RawPacketTap is not { } tap)
+                        continue;
+
                     {
                         var copied = new byte[packet->size];
                         new ReadOnlySpan<byte>(packet->data, packet->size).CopyTo(copied);
@@ -621,6 +676,7 @@ public unsafe partial class AudioDecoder : DecoderBase
                     if (resyncWithVideoRequired)
                     {
                         long explicitTarget = Volatile.Read(ref seekTargetTime);
+                        int flushEpochBeforeWait = Volatile.Read(ref rawFlushEpoch);
                         if (explicitTarget == AV_NOPTS_VALUE)
                         {
                             Monitor.Exit(lockCodecCtx);
@@ -628,6 +684,17 @@ public unsafe partial class AudioDecoder : DecoderBase
                             while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired && Volatile.Read(ref seekTargetTime) == AV_NOPTS_VALUE)
                                 Thread.Sleep(10);
                             Monitor.Enter(lockCodecCtx);
+                        }
+
+                        if (!ShouldContinueDecodedFrameAfterResyncWait(
+                                flushEpochBeforeWait,
+                                Volatile.Read(ref rawFlushEpoch),
+                                Status,
+                                Disposed,
+                                AudioStream != null))
+                        {
+                            av_frame_unref(frame);
+                            break;
                         }
 
                         long syncFloor = ResolveResyncTargetTicks(VideoDecoder.StartTime, Volatile.Read(ref seekTargetTime));

@@ -1273,8 +1273,12 @@ public unsafe partial class Demuxer : RunThreadBase
                 seekRet = AVERROR_EXIT;
                 return true;
             }
-            if (exactRet < 0 && CanDebug)
-                Log.Debug($"[PtsGuard] Audio exact boundary seek failed ({exactRet}) at {TicksToTime(decision.ExactBoundaryTicks)}");
+            if (exactRet < 0)
+            {
+                guard.OnExactBoundarySeekFailed();
+                if (CanWarn)
+                    Log.Warn($"[PtsGuard] Audio exact boundary seek failed ({exactRet}) at {TicksToTime(decision.ExactBoundaryTicks)}; reset audio anchor to resync with stream position");
+            }
         }
 
         if (isVideo && AudioStream != null)

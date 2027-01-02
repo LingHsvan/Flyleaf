@@ -148,6 +148,12 @@ public struct DemuxerPtsDiscontinuityGuard
     }
 
     /// <summary>
+    /// Synchronizes guard state after the secondary audio exact-boundary seek fails so the next packet
+    /// re-anchors to the actual demuxer stream position without spurious rewind skips or retry loops.
+    /// </summary>
+    public void OnExactBoundarySeekFailed() => OnAnchorReset();
+
+    /// <summary>
     /// Accepts a jumped packet after the underlying recovery seek itself failed, preventing repeated retries.
     /// </summary>
     /// <param name="packetPtsTicks">Packet timestamp in 100ns ticks.</param>
