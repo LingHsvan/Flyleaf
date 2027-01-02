@@ -115,6 +115,26 @@ public unsafe partial class Renderer
     float           autoHDRPeakNits     = 1000.0f;
     bool            displayHDREnabled;
     bool            hdrSwapchain;
+    nint            lastDisplayMonitor;
+    string          lastDisplayDeviceName;
+
+    /// <summary>
+    /// Determines whether display output changes require swapchain reconfiguration and resetting TrueHDR fault latches.
+    /// </summary>
+    public static bool ShouldReconfigureOnDisplayUpdate(
+        nint previousMonitor,
+        nint currentMonitor,
+        string previousDeviceName,
+        string currentDeviceName,
+        bool previousHdrEnabled,
+        bool currentHdrEnabled)
+    {
+        bool monitorChanged = previousMonitor != 0 && currentMonitor != 0 && previousMonitor != currentMonitor;
+        bool deviceChanged = !string.IsNullOrEmpty(previousDeviceName)
+            && !string.IsNullOrEmpty(currentDeviceName)
+            && !string.Equals(previousDeviceName, currentDeviceName, StringComparison.OrdinalIgnoreCase);
+        return monitorChanged || deviceChanged || previousHdrEnabled != currentHdrEnabled;
+    }
 
     internal delegate VideoFrame FillPlanesDelegate(ref AVFrame* frame);
     internal FillPlanesDelegate FillPlanes;
@@ -399,16 +419,19 @@ public unsafe partial class Renderer
             return;
 
         bool    updated         = false;
-        bool    hdrStateUpdated = false;
         float   sdrMinNits      = 0.203f;
         float   sdrPeakNits     = 203.0f;
         float   hdrMinNits      = 0.0f;
         float   hdrPeakNits     = 1000.0f;
         bool    hdrEnabled      = false;
+        nint    currentMonitor  = 0;
+        string  currentDeviceName = null;
 
         try
         {
             var desc = output.Description;
+            currentMonitor = desc.Monitor;
+            currentDeviceName = desc.DeviceName;
 
             DisplayConfig.TryGetHDRInfo(desc.DeviceName, out var hdr);
             hdrEnabled = hdr.Enabled;
@@ -477,14 +500,25 @@ public unsafe partial class Renderer
             updated = true;
         }
 
-        if (displayHDREnabled != hdrEnabled)
-        {
-            displayHDREnabled = hdrEnabled;
-            hdrStateUpdated = true;
-        }
+        bool prevHdrEnabled = displayHDREnabled;
+        bool outputReconfigNeeded = ShouldReconfigureOnDisplayUpdate(
+            lastDisplayMonitor,
+            currentMonitor,
+            lastDisplayDeviceName,
+            currentDeviceName,
+            prevHdrEnabled,
+            hdrEnabled);
+        if (currentMonitor != 0)
+            lastDisplayMonitor = currentMonitor;
+        if (!string.IsNullOrEmpty(currentDeviceName))
+            lastDisplayDeviceName = currentDeviceName;
 
-        if (hdrStateUpdated)
+        if (displayHDREnabled != hdrEnabled)
+            displayHDREnabled = hdrEnabled;
+
+        if (outputReconfigNeeded)
         {
+            trueHdrFaultTracker.Reset();
             var req = VPRequestType.UpdateSwapChain;
             if (scfg != null && ReferenceEquals(scfg, VideoDecoder.VideoStream) && VideoProcessor != VPSelection(out _, out _))
                 req |= VPRequestType.ReConfigVP;
@@ -494,7 +528,7 @@ public unsafe partial class Renderer
         if (updated)
             FLUpdateTargetNits();
 
-        if (updated || hdrStateUpdated)
+        if (updated || outputReconfigNeeded)
             RenderRequest();
     }
 

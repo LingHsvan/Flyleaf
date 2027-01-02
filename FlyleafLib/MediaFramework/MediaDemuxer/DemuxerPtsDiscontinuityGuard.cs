@@ -224,7 +224,12 @@ public struct DemuxerPtsDiscontinuityGuard
         long expectedNext = lastPtsTicks + effectiveDur;
         bool isForwardJump = packetPtsTicks > expectedNext && (packetPtsTicks - expectedNext) > ForwardJumpThresholdTicks;
         bool belowHighWater = hasBackwardSeekBelowHighWater && highWaterPtsTicks != NoPts && expectedNext < highWaterPtsTicks;
+        bool advancedPastLastRecovery = !recoveryPending
+            && lastRecoveryAnchorTicks != NoPts
+            && lastPtsTicks >= lastRecoveryAnchorTicks
+            && expectedNext > lastRecoveryAnchorTicks;
         bool alreadyAttempted = lastRecoveryAnchorTicks != NoPts
+            && !advancedPastLastRecovery
             && Math.Abs(expectedNext - lastRecoveryAnchorTicks) <= SameAnchorToleranceTicks;
 
         if (isForwardJump && belowHighWater && !alreadyAttempted)
