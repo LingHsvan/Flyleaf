@@ -27,6 +27,8 @@ public unsafe partial class Renderer
 
     static readonly TrueHdrNvidiaParams TrueHdrEnabledParams  = new() { Version = 4, Method = 3, Enable = 1 };
     static readonly TrueHdrNvidiaParams TrueHdrDisabledParams = new() { Version = 4, Method = 3, Enable = 0 };
+    static readonly VideoColor TrueHdrBlackVideoColor = new() { Rgba = new() { R = 0, G = 0, B = 0, A = 1 } };
+    static readonly Color4 TrueHdrBlackColor4 = new(0, 0, 0, 1);
 
     bool trueHdrNvidiaAvailable;
     bool trueHdrFaulted;
@@ -188,6 +190,7 @@ public unsafe partial class Renderer
             }
 
             vc1.VideoProcessorSetOutputColorSpace1(vp, ColorSpaceType.RgbFullG2084NoneP2020);
+            vc.VideoProcessorSetOutputBackgroundColor(vp, false, TrueHdrBlackVideoColor);
             if (!TrueHDR)
             {
                 TrueHDR = true;
@@ -214,6 +217,7 @@ public unsafe partial class Renderer
 
         trueHdrSurface?.Dispose();
         trueHdrSurface = null;
+        DisposeSecondaryTrueHdrSurfaces();
 
         try
         {
@@ -228,8 +232,22 @@ public unsafe partial class Renderer
                 vc1.VideoProcessorSetOutputColorSpace1(vp, ColorSpaceType.RgbFullG22NoneP709);
             else if (vc != null && vp != null)
                 vc.VideoProcessorSetOutputColorSpace(vp, d3ColorOut);
+            if (vc != null && vp != null)
+                vc.VideoProcessorSetOutputBackgroundColor(vp, false, ucfg.d3BackColor);
         }
         catch { }
+    }
+
+    void DisposeSecondaryTrueHdrSurfaces()
+    {
+        lock (lockRenderLoops)
+        {
+            foreach (var output in outputs)
+            {
+                output.Chain.TrueHdrSurface?.Dispose();
+                output.Chain.TrueHdrSurface = null;
+            }
+        }
     }
 
     bool SetTrueHdrOutputState(bool enabled)
@@ -244,7 +262,7 @@ public unsafe partial class Renderer
                 var param = enabled ? TrueHdrEnabledParams : TrueHdrDisabledParams;
                 var hr = vc.VideoProcessorSetStreamExtension(
                     vp, 0, NVIDIA_TRUE_HDR_INTERFACE_GUID, (uint)sizeof(TrueHdrNvidiaParams), (nint)(&param));
-                if (enabled && hr.Failure)
+                if (hr.Failure)
                     return false;
             }
             else if (enabled)
@@ -258,6 +276,7 @@ public unsafe partial class Renderer
             else
                 return false;
 
+            vc.VideoProcessorSetOutputBackgroundColor(vp, false, enabled ? TrueHdrBlackVideoColor : ucfg.d3BackColor);
             return true;
         }
         catch
@@ -319,7 +338,30 @@ public unsafe partial class Renderer
                 return false;
             }
 
-            D3Blt(surface.VPOV, surface.Texture, surface.RTV, padding, ref paddingCache, throwOnError: true);
+            // Keep the intermediate PQ10 surface letterbox/padding pure black so non-black BackColor is never fed into PqEotfToNits.
+            vc.VideoProcessorSetOutputBackgroundColor(vp, false, TrueHdrBlackVideoColor);
+            if (padding is { } region)
+            {
+                Format format = surface.Texture.Description.Format;
+                if (paddingCache.Texture?.Description is not { } desc || desc.Width != region.Width ||
+                    desc.Height != region.Height || desc.Format != format)
+                {
+                    paddingCache.Dispose();
+                    var padded = device.CreateTexture2D(format, region.Width, region.Height, bindFlags: BindFlags.RenderTarget);
+                    try { paddingCache.Output = vd.CreateVideoProcessorOutputView(padded, ve, vpovd); }
+                    catch { padded.Dispose(); throw; }
+                    paddingCache.Texture = padded;
+                }
+
+                vc.VideoProcessorBlt(vp, paddingCache.Output, 0, 1, vpsa).CheckError();
+                context.ClearRenderTargetView(surface.RTV, TrueHdrBlackColor4);
+                context.CopySubresourceRegion(surface.Texture, 0, region.X, region.Y, 0, paddingCache.Texture, 0, region.ReadRegion);
+            }
+            else
+            {
+                context.ClearRenderTargetView(surface.RTV, TrueHdrBlackColor4);
+                D3Blt(surface.VPOV, surface.Texture, surface.RTV, null, ref paddingCache, throwOnError: true);
+            }
 
             context.OMSetRenderTargets(dstRtv);
             context.OMSetBlendState(null);
@@ -367,6 +409,7 @@ public unsafe partial class Renderer
         }
         trueHdrFaulted = false;
         trueHdrSurface?.Dispose(); trueHdrSurface = null;
+        DisposeSecondaryTrueHdrSurfaces();
         trueHdrSampler?.Dispose(); trueHdrSampler = null;
         trueHdrPS?.Dispose();      trueHdrPS = null;
         trueHdrVS?.Dispose();      trueHdrVS = null;
