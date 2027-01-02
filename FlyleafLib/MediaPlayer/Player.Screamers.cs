@@ -109,12 +109,14 @@ unsafe partial class Player
         long bufferedDuration = 0;
         long audioEnd = 0;
         double audioSpeed = 1;
+        AudioFrame curFrame = null;
 
         while (IsPlaying)
         {
             if (seeks.TryPop(out var seekData))
             {
                 SeekStarted?.Invoke(this, seekData.ms);
+                curFrame = null;
                 requiresBuffering = true;
                 int seekResult = -1;
                 try
@@ -136,6 +138,7 @@ unsafe partial class Player
 
             if (requiresBuffering)
             {
+                curFrame = null;
                 OnBufferingStarted();
                 AudioBuffer();
                 audioEnd = aFrame?.Timestamp ?? 0;
@@ -151,11 +154,27 @@ unsafe partial class Player
                 OnBufferingCompleted();
             }
 
-            if (bufferedDuration != 0 || !AudioDecoder.Frames.IsEmpty)
+            if (bufferedDuration != 0 || !AudioDecoder.Frames.IsEmpty || curFrame != null)
                 bufferedDuration = Audio.GetBufferedDuration();
+            bool hadCritical = Audio.HasCriticalError;
+            if ((hadCritical || bufferedDuration > 3_0000) && Audio.CheckRenderStallAndRecover())
+            {
+                bufferedDuration = 0;
+                continue;
+            }
+
+            if (ShouldPauseAudioScreamerForUnavailableDevice(
+                Audio.IsDeviceReady, hadCritical, Audio.HasCriticalError, Audio.HasFailedInitialization))
+            {
+                if (!IsPlaying || (AudioDecoder.Status == MediaFramework.Status.Ended && curFrame == null && AudioDecoder.Frames.IsEmpty))
+                    break;
+                Thread.Sleep(50);
+                continue;
+            }
+
             Subtitles.UpdateLyrics(audioEnd - (long)(bufferedDuration * audioSpeed));
 
-            if (AudioDecoder.Frames.IsEmpty)
+            if (curFrame == null && AudioDecoder.Frames.IsEmpty)
             {
                 if (bufferedDuration == 0)
                 {
@@ -175,18 +194,26 @@ unsafe partial class Player
             {
                 do
                 {
-                    AudioDecoder.Frames.TryDequeue(out aFrame);
-                    if (aFrame == null || !IsPlaying)
+                    if (curFrame == null)
+                        AudioDecoder.Frames.TryDequeue(out curFrame);
+                    if (curFrame == null || !IsPlaying)
                         break;
 
-                    if (!Audio.AddSamples(aFrame))
+                    int sampleBytes = AudioDecoder.SampleBytes;
+                    double sampleRateTb = AudioDecoder.SampleRateTimebase;
+                    if (sampleBytes <= 0 || sampleRateTb <= 0)
                         break;
-                    long frameDuration = (long)((aFrame.dataLen / AudioDecoder.SampleBytes) * AudioDecoder.SampleRateTimebase);
+
+                    if (!Audio.AddSamples(curFrame))
+                        break;
+                    aFrame = curFrame;
+                    long frameDuration = (long)((curFrame.dataLen / sampleBytes) * sampleRateTb);
                     bufferedDuration += frameDuration;
-                    audioSpeed = aFrame.speed;
-                    audioEnd = aFrame.Timestamp + (long)(frameDuration * audioSpeed);
-                    UpdateCurTime(aFrame.Timestamp, false);
-                } while (bufferedDuration < 100 * 10000);
+                    audioSpeed = curFrame.speed;
+                    audioEnd = curFrame.Timestamp + (long)(frameDuration * audioSpeed);
+                    UpdateCurTime(curFrame.Timestamp, false);
+                    curFrame = null;
+                } while (bufferedDuration < 100 * 10000 && !Audio.HasCriticalError && Audio.IsDeviceReady);
 
                 Thread.Sleep(20);
             }

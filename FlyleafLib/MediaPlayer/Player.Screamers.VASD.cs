@@ -748,7 +748,11 @@ unsafe partial class Player
                     continue;
                 }
 
-                TransitionMasterClockInPlace(extClock, isExternalNow, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard);
+                if (!TransitionMasterClockInPlace(extClock, isExternalNow, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard))
+                {
+                    requiresBuffering = true;
+                    continue;
+                }
                 lastBufferCompletedMonoMs = Environment.TickCount64;
             }
             if (TryReanchorExternalClock(extClock, vFrame.Timestamp, ref startTicks))
@@ -850,7 +854,11 @@ unsafe partial class Player
                     {
                         if (ShouldTransitionMasterClock(latestIsExternal, wasExternalAudio))
                         {
-                            TransitionMasterClockInPlace(latestExtClock, latestIsExternal, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard);
+                            if (!TransitionMasterClockInPlace(latestExtClock, latestIsExternal, vFrame.Timestamp, ref wasExternalAudio, ref resyncGuard))
+                            {
+                                requiresBuffering = true;
+                                continue;
+                            }
                             lastBufferCompletedMonoMs = Environment.TickCount64;
                         }
                         if (!Renderer.RenderPlay(vFrame, secondField))
@@ -1351,8 +1359,8 @@ unsafe partial class Player
             {
                 aFrame = null;
                 isScreamerVASDAudio = false;
+                Audio.ClearBuffer();
             }
-            Audio.ClearBuffer();
         }
 
         if (CanInfo) Log.Info($"[A] Finished at {TicksToTimeMini(curTime)}");
@@ -1472,15 +1480,15 @@ unsafe partial class Player
         }
     }
 
-    void TransitionMasterClockInPlace(
+    bool TransitionMasterClockInPlace(
         IExternalAudioClock extClock,
         bool isExternalNow,
         long frameTimestampTicks,
         ref bool wasExternalAudio,
         ref ExternalClockResyncGuard resyncGuard)
     {
-        if (ShouldStopAudioScreamerForClockTransition(isExternalNow, wasExternalAudio))
-            StopScreamerVASDAudio();
+        if (ShouldStopAudioScreamerForClockTransition(isExternalNow, wasExternalAudio) && !StopScreamerVASDAudio())
+            return false;
 
         if (isExternalNow)
         {
@@ -1503,6 +1511,8 @@ unsafe partial class Player
             ResetAudioGapGuard();
             EnsureNativeAudioStarted();
         }
+
+        return true;
     }
     void StartScreamerVASDAudio()
     {
@@ -1514,7 +1524,7 @@ unsafe partial class Player
         if (!Audio.IsOpenedRealtime || !Audio.Enabled || ExternalAudioActive || !Audio.IsDeviceReady)
             return;
 
-        if (!StopScreamerVASDAudioLocked())
+        if (!StopScreamerVASDAudioLocked(clearAlignedFrame: false))
             return;
 
         int gen = Interlocked.Increment(ref screamerVASDAudioGen);
@@ -1529,12 +1539,12 @@ unsafe partial class Player
         };
         t.Start();
     }
-    void StopScreamerVASDAudio()
+    bool StopScreamerVASDAudio()
     {
         lock (lockScreamerVASDAudio)
-            StopScreamerVASDAudioLocked();
+            return StopScreamerVASDAudioLocked();
     }
-    bool StopScreamerVASDAudioLocked()
+    bool StopScreamerVASDAudioLocked(bool clearAlignedFrame = true)
     {
         stopScreamerVASDAudio = true;
         bool stopped = WaitForAudioScreamerStop(
@@ -1549,7 +1559,8 @@ unsafe partial class Player
             return false;
         }
 
-        aFrame = null;
+        if (clearAlignedFrame)
+            aFrame = null;
         stopScreamerVASDAudio = false;
         return true;
     }

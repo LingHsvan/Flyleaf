@@ -269,7 +269,9 @@ public unsafe partial class AudioDecoder : DecoderBase
            && !disposed
            && hasAudioStream
            && status != Status.Stopped
-           && status != Status.Stopping;
+           && status != Status.Stopping
+           && status != Status.Pausing
+           && status != Status.Paused;
 
     AVPacket* pendingRawPacket;
     bool hasPendingRawPacket;

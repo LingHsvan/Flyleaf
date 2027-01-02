@@ -113,7 +113,7 @@ public sealed class AudioVoiceLifecycle
 
     /// <summary>
     /// Executes voice initialization using <see cref="ShouldAllowInitialize"/> and <see cref="PlanInitialization"/>.
-    /// Falls back from <see cref="AudioVoiceInitPlan.RecreateSourceVoice"/> to <see cref="AudioVoiceInitPlan.FullRebuild"/> on error.
+    /// Falls back from <see cref="AudioVoiceInitPlan.ReuseAll"/> and <see cref="AudioVoiceInitPlan.RecreateSourceVoice"/> to <see cref="AudioVoiceInitPlan.FullRebuild"/> on error.
     /// </summary>
     public AudioVoiceInitPlan Initialize(
         bool isOpened,
@@ -145,7 +145,15 @@ public sealed class AudioVoiceLifecycle
         {
             if (plan == AudioVoiceInitPlan.ReuseAll)
             {
-                onReuseAll();
+                try
+                {
+                    onReuseAll();
+                }
+                catch
+                {
+                    plan = AudioVoiceInitPlan.FullRebuild;
+                    onFullRebuild(normalizedDevice, targetFormat);
+                }
             }
             else if (plan == AudioVoiceInitPlan.RecreateSourceVoice)
             {
@@ -911,11 +919,10 @@ public class Audio : NotifyPropertyChanged
             void OnReuseAll()
             {
                 ClearBuffer();
-                if (sourceVoice != null)
-                {
-                    sourceVoice.Start();
-                    sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
-                }
+                if (engineCriticalError || sourceVoice == null || masteringVoice == null)
+                    throw new InvalidOperationException("Cannot reuse XAudio2 voice in invalid or critical error state");
+                sourceVoice.Start();
+                sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
                 if (SourceVoiceFormat == null
                     || SourceVoiceFormat.SampleRate != targetFormat.SampleRate
                     || SourceVoiceFormat.ChannelLayout != channelLayoutStr
