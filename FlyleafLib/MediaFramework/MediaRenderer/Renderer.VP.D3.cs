@@ -1040,6 +1040,9 @@ public unsafe partial class Renderer
         vpsa[0].InputSurface= frame.VPIV;
         vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
 
+        if (!TrueHDR && trueHdrFaultTracker.TryConsumeRecoveryRetry(Environment.TickCount64) && IsTrueHdrEligibleForInput())
+            VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.ReConfigVP);
+
         if (TrueHDR)
         {
             if (SwapChain.HDR && SwapChain.BackBuffer is { } trueHdrBackBuffer &&
@@ -1052,8 +1055,9 @@ public unsafe partial class Renderer
                 return true;
             }
 
-            trueHdrFaulted = true;
-            DisableTrueHdrD3();
+            // Avoid double-counting if TryRenderTrueHdrBridge already recorded the fault and disabled TrueHDR.
+            if (TrueHDR)
+                HandleTrueHdrTransientFault("SwapChain unavailable for TrueHDR render");
             if (SwapChain.HDR)
             {
                 UpdateHDRSwapchain();

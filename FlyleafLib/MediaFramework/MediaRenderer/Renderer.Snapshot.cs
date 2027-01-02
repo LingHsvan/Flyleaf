@@ -53,9 +53,7 @@ public unsafe partial class Renderer
                     bool restoreTrueHdr = TrueHDR;
                     if (restoreTrueHdr && !SetTrueHdrOutputState(false))
                     {
-                        Log.Warn("[TrueHDR] Failed to suspend TrueHDR for snapshot; falling back to SDR D3D11VP.");
-                        trueHdrFaulted = true;
-                        DisableTrueHdrD3();
+                        HandleTrueHdrTransientFault("Failed to suspend TrueHDR for snapshot");
                         if (SwapChain.HDR)
                             VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
                         return null;
@@ -73,8 +71,7 @@ public unsafe partial class Renderer
                     {
                         if (restoreTrueHdr && !SetTrueHdrOutputState(true))
                         {
-                            trueHdrFaulted = true;
-                            DisableTrueHdrD3();
+                            HandleTrueHdrTransientFault("Failed to restore TrueHDR after snapshot");
                             if (SwapChain.HDR)
                                 VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
                         }

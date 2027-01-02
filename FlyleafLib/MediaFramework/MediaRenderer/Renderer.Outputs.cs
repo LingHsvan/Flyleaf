@@ -138,6 +138,9 @@ public unsafe partial class Renderer
                 {
                     if (SwapChain.CanPresent && d3CanPresent)
                         D3ApplyViewport(Viewport, ControlWidth, ControlHeight, out _);
+                    context.RSSetViewport(Viewport);
+                    if (SwapChain.CanPresent && SwapChain.BackBufferRtv != null)
+                        context.OMSetRenderTargets(SwapChain.BackBufferRtv);
                     d3SourceRect = previousSource;
                 }
                 else if (hasFrame)
@@ -184,7 +187,7 @@ public unsafe partial class Renderer
                 vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
                 if (TrueHDR && chain.HDR)
                 {
-                    if (!TryRenderTrueHdrBridge(chain.BackBufferRtv, (uint)width, (uint)height, padding, ref chain.D3Padding, ref chain.TrueHdrSurface))
+                    if (!TryRenderTrueHdrBridge(chain.BackBufferRtv, (uint)width, (uint)height, padding, ref chain.D3Padding, ref chain.TrueHdrSurface, viewport, SwapChain?.BackBufferRtv))
                     {
                         context.ClearRenderTargetView(chain.BackBufferRtv, ucfg.flBackColor);
                         if (SwapChain.HDR)
@@ -213,9 +216,7 @@ public unsafe partial class Renderer
                         bool restoreTrueHdr = TrueHDR && !chain.HDR;
                         if (restoreTrueHdr && !SetTrueHdrOutputState(false))
                         {
-                            Log.Warn("[TrueHDR] Failed to suspend TrueHDR for SDR secondary output; falling back to SDR D3D11VP.");
-                            trueHdrFaulted = true;
-                            DisableTrueHdrD3();
+                            HandleTrueHdrTransientFault("Failed to suspend TrueHDR for SDR secondary output");
                             if (SwapChain.HDR)
                                 VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
                             context.ClearRenderTargetView(chain.BackBufferRtv, ucfg.flBackColor);
@@ -230,8 +231,7 @@ public unsafe partial class Renderer
                             {
                                 if (restoreTrueHdr && !SetTrueHdrOutputState(true))
                                 {
-                                    trueHdrFaulted = true;
-                                    DisableTrueHdrD3();
+                                    HandleTrueHdrTransientFault("Failed to restore TrueHDR after SDR secondary output");
                                     if (SwapChain.HDR)
                                         VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.Resize, execute: true);
                                 }

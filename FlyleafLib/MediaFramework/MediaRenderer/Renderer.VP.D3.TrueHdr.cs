@@ -31,7 +31,7 @@ public unsafe partial class Renderer
     static readonly Color4 TrueHdrBlackColor4 = new(0, 0, 0, 1);
 
     bool trueHdrNvidiaAvailable;
-    bool trueHdrFaulted;
+    TrueHdrFaultTracker trueHdrFaultTracker;
 
     public bool TrueHDR { get; private set; }
     public bool SupportsNvidiaTrueHDR =>
@@ -148,7 +148,7 @@ public unsafe partial class Renderer
         ucfg.AllowHDRSwapchain &&
         ucfg.TrueHDR &&
         trueHdrNvidiaAvailable &&
-        !trueHdrFaulted &&
+        !trueHdrFaultTracker.IsSuspended(Environment.TickCount64) &&
         displayHDREnabled &&
         scfg != null &&
         scfg.HDRFormat == HDRFormat.None &&
@@ -158,13 +158,32 @@ public unsafe partial class Renderer
 
     internal void UpdateTrueHDR()
     {
-        trueHdrFaulted = false;
+        trueHdrFaultTracker.Reset();
         VPSwitchCheck(VPRequestType.UpdateSwapChain | VPRequestType.ReConfigVP);
+    }
+
+    bool HandleTrueHdrTransientFault(string contextMessage)
+    {
+        bool latched = trueHdrFaultTracker.RecordTransientFault(Environment.TickCount64);
+        if (latched)
+            Log.Warn($"[TrueHDR] {contextMessage}; reached {TrueHdrFaultTracker.MaxConsecutiveFaults} consecutive faults, latching fallback to SDR D3D11VP.");
+        else
+            Log.Warn($"[TrueHDR] {contextMessage}; temporarily falling back to SDR D3D11VP (attempt {trueHdrFaultTracker.ConsecutiveFaults}/{TrueHdrFaultTracker.MaxConsecutiveFaults}).");
+        DisableTrueHdrD3();
+        return latched;
+    }
+
+    void HandleTrueHdrPermanentFault(string contextMessage)
+    {
+        Log.Warn($"[TrueHDR] {contextMessage}; falling back to SDR D3D11VP.");
+        trueHdrFaultTracker.LatchPermanent();
+        DisableTrueHdrD3();
     }
 
     bool TryEnableTrueHdrD3()
     {
-        if (vc == null || vp == null || gpuAdapter?.Vendor != GPUVendor.Nvidia || !trueHdrNvidiaAvailable || trueHdrFaulted)
+        if (vc == null || vp == null || gpuAdapter?.Vendor != GPUVendor.Nvidia || !trueHdrNvidiaAvailable ||
+            trueHdrFaultTracker.IsSuspended(Environment.TickCount64))
             return false;
 
         try
@@ -174,18 +193,14 @@ public unsafe partial class Renderer
                 vp, 0, NVIDIA_TRUE_HDR_INTERFACE_GUID, (uint)sizeof(TrueHdrNvidiaParams), (nint)(&enable));
             if (hr.Failure)
             {
-                Log.Warn($"[TrueHDR] VideoProcessorSetStreamExtension failed (0x{hr.Code:X8}); falling back to SDR D3D11VP.");
-                trueHdrFaulted = true;
-                DisableTrueHdrD3();
+                HandleTrueHdrTransientFault($"VideoProcessorSetStreamExtension failed (0x{hr.Code:X8})");
                 return false;
             }
 
             using var vc1 = vc.QueryInterfaceOrNull<ID3D11VideoContext1>();
             if (vc1 == null)
             {
-                Log.Warn("[TrueHDR] ID3D11VideoContext1 unavailable; falling back to SDR D3D11VP.");
-                trueHdrFaulted = true;
-                DisableTrueHdrD3();
+                HandleTrueHdrPermanentFault("ID3D11VideoContext1 unavailable");
                 return false;
             }
 
@@ -200,9 +215,7 @@ public unsafe partial class Renderer
         }
         catch (Exception ex)
         {
-            Log.Warn($"[TrueHDR] Enable failed ({ex.Message}); falling back to SDR D3D11VP.");
-            trueHdrFaulted = true;
-            DisableTrueHdrD3();
+            HandleTrueHdrTransientFault($"Enable failed ({ex.Message})");
             return false;
         }
     }
@@ -318,7 +331,7 @@ public unsafe partial class Renderer
     }
 
     bool TryRenderTrueHdrBridge(ID3D11RenderTargetView dstRtv, uint width, uint height)
-        => TryRenderTrueHdrBridge(dstRtv, width, height, d3PaddingBlit, ref d3Padding, ref trueHdrSurface);
+        => TryRenderTrueHdrBridge(dstRtv, width, height, d3PaddingBlit, ref d3Padding, ref trueHdrSurface, Viewport, dstRtv);
 
     bool TryRenderTrueHdrBridge(
         ID3D11RenderTargetView dstRtv,
@@ -326,15 +339,16 @@ public unsafe partial class Renderer
         uint height,
         D3PaddingBlit? padding,
         ref D3PaddingSurface paddingCache,
-        ref D3TrueHdrSurface surface)
+        ref D3TrueHdrSurface surface,
+        Viewport restoreViewport,
+        ID3D11RenderTargetView restoreRtv)
     {
+        bool contextModified = false;
         try
         {
             if (!EnsureTrueHdrResources(width, height, ref surface))
             {
-                Log.Warn("[TrueHDR] Unable to allocate PQ10->scRGB bridge resources; falling back to SDR D3D11VP.");
-                trueHdrFaulted = true;
-                DisableTrueHdrD3();
+                HandleTrueHdrTransientFault("Unable to allocate PQ10->scRGB bridge resources");
                 return false;
             }
 
@@ -363,6 +377,7 @@ public unsafe partial class Renderer
                 D3Blt(surface.VPOV, surface.Texture, surface.RTV, null, ref paddingCache, throwOnError: true);
             }
 
+            contextModified = true;
             context.OMSetRenderTargets(dstRtv);
             context.OMSetBlendState(null);
             context.RSSetState(null);
@@ -374,29 +389,34 @@ public unsafe partial class Renderer
             context.PSSetShaderResource(0, surface.SRV);
             context.PSSetSampler(0, trueHdrSampler);
             context.Draw(3, 0);
+            trueHdrFaultTracker.RecordSuccess();
             return true;
         }
         catch (Exception ex)
         {
-            Log.Warn($"[TrueHDR] PQ10->scRGB bridge failed ({ex.Message}); falling back to SDR D3D11VP.");
-            trueHdrFaulted = true;
-            DisableTrueHdrD3();
+            HandleTrueHdrTransientFault($"PQ10->scRGB bridge failed ({ex.Message})");
             return false;
         }
         finally
         {
-            // Unbind SRV and restore shared Flyleaf immediate-context state on both success and failure
-            try
+            if (contextModified)
             {
-                context.PSSetShaderResource(0, null);
-                context.PSSetShader(null);
-                context.VSSetShader(vsMain);
-                context.IASetInputLayout(inputLayout);
-                context.PSSetSampler(0, samplerLinear);
-                context.RSSetViewport(Viewport);
-                context.OMSetRenderTargets(dstRtv);
+                // Unbind SRV and restore caller's immediate-context state on both success and failure
+                try
+                {
+                    context.PSSetShaderResource(0, null);
+                    context.PSSetShader(null);
+                    context.VSSetShader(vsMain);
+                    context.IASetInputLayout(inputLayout);
+                    context.PSSetSampler(0, samplerLinear);
+                    context.RSSetViewport(restoreViewport);
+                    if (restoreRtv != null)
+                        context.OMSetRenderTargets(restoreRtv);
+                    else
+                        context.OMSetRenderTargets((ID3D11RenderTargetView)null);
+                }
+                catch { }
             }
-            catch { }
         }
     }
 
@@ -407,11 +427,100 @@ public unsafe partial class Renderer
             TrueHDR = false;
             RaiseUI(nameof(TrueHDR));
         }
-        trueHdrFaulted = false;
+        trueHdrFaultTracker.Reset();
         trueHdrSurface?.Dispose(); trueHdrSurface = null;
         DisposeSecondaryTrueHdrSurfaces();
         trueHdrSampler?.Dispose(); trueHdrSampler = null;
         trueHdrPS?.Dispose();      trueHdrPS = null;
         trueHdrVS?.Dispose();      trueHdrVS = null;
+    }
+}
+
+/// <summary>
+/// Pure-logic tracker for transient TrueHDR faults with bounded exponential backoff recovery
+/// before latching fallback to SDR D3D11VP.
+/// </summary>
+public struct TrueHdrFaultTracker
+{
+    /// <summary>Maximum consecutive transient faults allowed before latching fallback.</summary>
+    public const int MaxConsecutiveFaults = 3;
+
+    /// <summary>Base backoff interval in milliseconds before retrying after the first transient fault.</summary>
+    public const long BaseRetryBackoffMs = 2_000;
+
+    int consecutiveFaults;
+    bool isLatched;
+    bool hasPendingRecovery;
+    long retryAfterMs;
+
+    /// <summary>Gets the number of consecutive faults recorded since the last success or reset.</summary>
+    public readonly int ConsecutiveFaults => consecutiveFaults;
+
+    /// <summary>Gets whether fallback is permanently latched until reset or output reconfiguration.</summary>
+    public readonly bool IsLatched => isLatched;
+
+    /// <summary>Gets whether an automatic recovery retry is scheduled after the backoff deadline.</summary>
+    public readonly bool HasPendingRecovery => hasPendingRecovery;
+
+    /// <summary>Returns whether TrueHDR should currently stay disabled (latched or waiting for backoff).</summary>
+    public readonly bool IsSuspended(long nowMs)
+        => isLatched || (hasPendingRecovery && nowMs < retryAfterMs);
+
+    /// <summary>
+    /// Records a transient TrueHDR failure and returns true if the fault limit was reached and fallback is now latched.
+    /// </summary>
+    public bool RecordTransientFault(long nowMs)
+    {
+        consecutiveFaults++;
+        if (consecutiveFaults >= MaxConsecutiveFaults)
+        {
+            isLatched = true;
+            hasPendingRecovery = false;
+            retryAfterMs = 0;
+            return true;
+        }
+
+        hasPendingRecovery = true;
+        retryAfterMs = nowMs + (BaseRetryBackoffMs << Math.Min(consecutiveFaults - 1, 2));
+        return false;
+    }
+
+    /// <summary>Permanently latches fallback (used when required D3D11 interfaces are unavailable).</summary>
+    public void LatchPermanent()
+    {
+        isLatched = true;
+        hasPendingRecovery = false;
+        retryAfterMs = 0;
+        consecutiveFaults = MaxConsecutiveFaults;
+    }
+
+    /// <summary>Consumes a single pending recovery retry once the backoff interval has elapsed.</summary>
+    public bool TryConsumeRecoveryRetry(long nowMs)
+    {
+        if (isLatched || !hasPendingRecovery || nowMs < retryAfterMs)
+            return false;
+
+        hasPendingRecovery = false;
+        return true;
+    }
+
+    /// <summary>Clears consecutive fault count and pending retry after a successful TrueHDR render pass.</summary>
+    public void RecordSuccess()
+    {
+        if (consecutiveFaults > 0 || hasPendingRecovery)
+        {
+            consecutiveFaults = 0;
+            hasPendingRecovery = false;
+            retryAfterMs = 0;
+        }
+    }
+
+    /// <summary>Resets all fault, latch, and backoff state.</summary>
+    public void Reset()
+    {
+        consecutiveFaults = 0;
+        isLatched = false;
+        hasPendingRecovery = false;
+        retryAfterMs = 0;
     }
 }

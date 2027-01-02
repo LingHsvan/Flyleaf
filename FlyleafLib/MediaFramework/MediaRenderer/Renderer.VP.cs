@@ -209,7 +209,7 @@ public unsafe partial class Renderer
             Frames.SetRendererFrame(null);
         
         scfg = videoStream;
-        trueHdrFaulted = false;
+        trueHdrFaultTracker.Reset();
         Interlocked.And(ref pendingVPRequests, ~(int)VPRequestType.ReConfigVP);
         VPConfigHelper(true, frame);
 
