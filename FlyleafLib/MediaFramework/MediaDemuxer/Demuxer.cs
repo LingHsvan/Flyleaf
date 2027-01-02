@@ -1183,10 +1183,19 @@ public unsafe partial class Demuxer : RunThreadBase
         return AVERROR_EAGAIN;
     }
 
+    internal static bool SupportsFragmentDiscontinuityRecovery(string demuxerName)
+    {
+        if (string.IsNullOrWhiteSpace(demuxerName))
+            return false;
+
+        return demuxerName.Contains("mp4", StringComparison.OrdinalIgnoreCase)
+            || demuxerName.Contains("mov", StringComparison.OrdinalIgnoreCase);
+    }
+
     bool TryRecoverFragmentDiscontinuityLocked(AVPacket* target, CancellationToken cancellationToken, out int seekRet)
     {
         seekRet = 0;
-        if (target == null || fmtCtx == null)
+        if (target == null || fmtCtx == null || !SupportsFragmentDiscontinuityRecovery(Name))
             return false;
 
         bool isVideo = VideoStream != null;
