@@ -506,8 +506,7 @@ public class Audio : NotifyPropertyChanged
                 catch (Exception ex)
                 {
                     hadCritical = true;
-                    engineCriticalError = true;
-                    Volatile.Write(ref lastCriticalError, $"{ex.GetType().Name}: {ex.Message}");
+                    MarkEngineCriticalError("CheckRenderStall", ex);
                 }
             }
 
@@ -1107,10 +1106,22 @@ public class Audio : NotifyPropertyChanged
         RaiseUI(nameof(MasteringVoiceFormat));
     }
 
+    /// <summary>Formats a critical XAudio2 error with its source, exception type, message, and HRESULT.</summary>
+    public static string FormatCriticalError(string source, Exception ex)
+        => ex == null
+            ? (string.IsNullOrEmpty(source) ? "XAudio2CriticalError" : source)
+            : $"{source}: {ex.GetType().Name}: {ex.Message} (hr=0x{ex.HResult:X8})";
+
+    void MarkEngineCriticalError(string source, Exception ex)
+    {
+        Volatile.Write(ref lastCriticalError, FormatCriticalError(source, ex));
+        engineCriticalError = true;
+    }
+
     // TBR: Very rarely could crash the app on audio device change while playing? Requires two locks (Audio's locker and aFrame)
     // The process was terminated due to an internal error in the .NET Runtime at IP 00007FFA6725DA03 (00007FFA67090000) with exit code c0000005.
     [System.Security.SecurityCritical]
-    internal void AddSamples(AudioFrame aFrame)
+    internal bool AddSamples(AudioFrame aFrame)
     {
         EventHandler<AudioFrame> samplesAddedHandler = null;
         bool submitted = false;
@@ -1120,19 +1131,19 @@ public class Audio : NotifyPropertyChanged
             try
             {
                 if (aFrame == null)
-                    return;
+                    return false;
 
                 if (sourceVoice == null || engineCriticalError)
                 {
                     EnsureInitializedFromDecoder();
                     if (sourceVoice == null || engineCriticalError)
-                        return;
+                        return false;
                 }
 
                 var audioDec = decoder?.AudioDecoder;
                 int sampleBytes = audioDec != null ? audioDec.SampleBytes : 0;
                 if (sampleBytes <= 0)
-                    return;
+                    return false;
 
                 if (CanTrace)
                     player.Log.Trace($"[A] Presenting {TicksToTime(aFrame.Timestamp)}");
@@ -1152,10 +1163,10 @@ public class Audio : NotifyPropertyChanged
             }
             catch (Exception e) // Happens on audio device changed/removed
             {
+                submittedSamples = 0;
+                MarkEngineCriticalError("AddSamples", e);
                 if (CanDebug)
                     player.Log.Debug($"[Audio] Submitting samples failed ({e.Message})");
-
-                ClearBuffer();
             }
         }
 
@@ -1168,6 +1179,8 @@ public class Audio : NotifyPropertyChanged
                     player.Log.Debug($"[Audio] SamplesAdded subscriber failed ({e.Message})");
             }
         }
+
+        return submitted;
     }
     internal long GetBufferedDuration()
     {
@@ -1183,8 +1196,9 @@ public class Audio : NotifyPropertyChanged
                     ? (long)((submittedSamples - played) * sourceSampleRateTb)
                     : 0;
             }
-            catch
+            catch (Exception e)
             {
+                MarkEngineCriticalError("GetBufferedDuration", e);
                 return 0;
             }
         }
@@ -1243,6 +1257,7 @@ public class Audio : NotifyPropertyChanged
             catch (Exception e)
             {
                 submittedSamples = 0;
+                MarkEngineCriticalError("ClearBuffer", e);
                 if (CanDebug)
                     player.Log.Debug($"[Audio] ClearBuffer failed ({e.Message})");
             }

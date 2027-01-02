@@ -320,6 +320,18 @@ public unsafe partial class DecoderContext : PluginHandler
     public static bool ShouldStartAudioAfterSeek(bool interrupt, bool videoDecoderRunning, bool playerIsPlaying)
         => !interrupt && (videoDecoderRunning || playerIsPlaying);
 
+    /// <summary>
+    /// Determines whether <see cref="SeekAudio(long, bool)"/> should arm <see cref="MediaDecoder.AudioDecoder.SetSeekResyncTarget"/>.
+    /// </summary>
+    public static bool ShouldSetAudioSeekResyncTarget(
+        int seekResult,
+        bool isLive,
+        bool isHlsLive,
+        long ms,
+        bool cancellationRequested,
+        bool interrupt)
+        => seekResult >= 0 && !cancellationRequested && !interrupt && !isLive && !isHlsLive && ms > 0;
+
     internal int SeekAudio(long ms, bool forward, CancellationToken cancellationToken)
     {
         int ret = 0;
@@ -344,7 +356,7 @@ public unsafe partial class DecoderContext : PluginHandler
 
             AudioDecoder.Flush();
 
-            if (!AudioDemuxer.IsLive && !AudioDemuxer.IsHLSLive && ms > 0)
+            if (ShouldSetAudioSeekResyncTarget(ret, AudioDemuxer.IsLive, AudioDemuxer.IsHLSLive, ms, cancellationToken.IsCancellationRequested, Interrupt))
                 AudioDecoder.SetSeekResyncTarget(ms * 10_000L);
             else
                 AudioDecoder.ClearSeekResyncTarget();

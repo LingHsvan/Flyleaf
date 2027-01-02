@@ -179,7 +179,8 @@ unsafe partial class Player
                     if (aFrame == null || !IsPlaying)
                         break;
 
-                    Audio.AddSamples(aFrame);
+                    if (!Audio.AddSamples(aFrame))
+                        break;
                     long frameDuration = (long)((aFrame.dataLen / AudioDecoder.SampleBytes) * AudioDecoder.SampleRateTimebase);
                     bufferedDuration += frameDuration;
                     audioSpeed = aFrame.speed;

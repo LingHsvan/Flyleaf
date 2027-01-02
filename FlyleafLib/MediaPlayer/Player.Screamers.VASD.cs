@@ -1139,6 +1139,24 @@ unsafe partial class Player
                 if (ExternalAudioActive || !Audio.IsOpenedRealtime || !Audio.Enabled)
                     break;
 
+                bufferTicks = Audio.GetBufferedDuration();
+                bool hadCritical = Audio.HasCriticalError;
+                if ((hadCritical || bufferTicks > 3_0000) && Audio.CheckRenderStallAndRecover())
+                {
+                    shouldResync = true;
+                    continue;
+                }
+
+                if (ShouldPauseAudioScreamerForUnavailableDevice(
+                    Audio.IsDeviceReady, hadCritical, Audio.HasCriticalError, Audio.HasFailedInitialization))
+                {
+                    if (decoderHasEnded && curFrame == null && AudioDecoder.Frames.IsEmpty)
+                        break;
+                    shouldResync = true;
+                    Thread.Sleep(50);
+                    continue;
+                }
+
                 if (curFrame == null)
                     AudioDecoder.Frames.TryDequeue(out curFrame);
 
@@ -1156,13 +1174,6 @@ unsafe partial class Player
                 if (sampleBytes <= 0 || sampleRateTb <= 0)
                 {
                     Thread.Sleep(10);
-                    continue;
-                }
-
-                bufferTicks = Audio.GetBufferedDuration();
-                if ((Audio.HasCriticalError || bufferTicks > 3_0000) && Audio.CheckRenderStallAndRecover())
-                {
-                    shouldResync = true;
                     continue;
                 }
 
@@ -1299,13 +1310,24 @@ unsafe partial class Player
                     if (fillSampleBytes <= 0 || fillSampleRateTb <= 0)
                         return;
 
-                    Audio.AddSamples(curFrame);
+                    if (!Audio.AddSamples(curFrame))
+                    {
+                        shouldResync = true;
+                        return;
+                    }
                     expectingPts = curFrame.Timestamp + (long)(speed * curFrame.dataLen / fillSampleBytes * fillSampleRateTb);
-                    while (AudioDecoder.Frames.TryDequeue(out curFrame) && curFrame != null && Audio.GetBufferedDuration() < MAX_PLAY_BUFFER)
+                    curFrame = null;
+                    while (ShouldContinueFillingAudioBuffer(Audio.GetBufferedDuration(), MAX_PLAY_BUFFER, Audio.HasCriticalError, Audio.IsDeviceReady)
+                        && AudioDecoder.Frames.TryDequeue(out curFrame) && curFrame != null)
                     {
                         desyncMs += (curFrame.Timestamp - expectingPts) / 10000;
-                        Audio.AddSamples(curFrame);
+                        if (!Audio.AddSamples(curFrame))
+                        {
+                            shouldResync = true;
+                            return;
+                        }
                         expectingPts = curFrame.Timestamp + (long)(speed * curFrame.dataLen / fillSampleBytes * fillSampleRateTb);
+                        curFrame = null;
 
                         if (desyncMs > MAX_DESYNC_MS)
                             break;
@@ -1335,6 +1357,26 @@ unsafe partial class Player
 
         if (CanInfo) Log.Info($"[A] Finished at {TicksToTimeMini(curTime)}");
     }
+    /// <summary>
+    /// Determines whether <c>ScreamerVASDAudio</c> should pause without draining decoded frames while the audio device is unavailable.
+    /// </summary>
+    public static bool ShouldPauseAudioScreamerForUnavailableDevice(
+        bool isDeviceReady,
+        bool hadCriticalError,
+        bool hasCriticalError,
+        bool hasFailedInitialization)
+        => !isDeviceReady && (hadCriticalError || hasCriticalError || hasFailedInitialization);
+
+    /// <summary>
+    /// Determines whether <c>FillBuffer</c> may dequeue another decoded audio frame for submission.
+    /// </summary>
+    public static bool ShouldContinueFillingAudioBuffer(
+        long bufferedDurationTicks,
+        long maxPlayBufferTicks,
+        bool hasCriticalError,
+        bool isDeviceReady)
+        => isDeviceReady && !hasCriticalError && bufferedDurationTicks < maxPlayBufferTicks;
+
     /// <summary>
     /// Actions planned by <see cref="PlanEnsureNativeAudioStarted"/> to restore native XAudio2 playback.
     /// </summary>
