@@ -70,10 +70,30 @@ unsafe partial class Player
         Audio.Refresh();
         if (Audio.IsOpenedRealtime && Audio.Enabled)
             Audio.EnsureInitializedFromDecoder();
+        if (!isAudioSwitch && Audio.IsDeviceReady && !isScreamerVASDAudio &&
+            ShouldStartAudioScreamerAfterOpen(
+                status,
+                requiresBuffering,
+                ExternalAudioActive,
+                Audio.IsOpenedRealtime,
+                Audio.Enabled,
+                decoder.VideoStream != null))
+            StartScreamerVASDAudio();
         UIAll();
     }
     private void Decoder_AudioFormatChanged(AudioDecoder x)
-        => Audio.Initialize(true);
+    {
+        Audio.Initialize(true);
+        if (!isAudioSwitch && Audio.IsDeviceReady && !isScreamerVASDAudio &&
+            ShouldStartAudioScreamerAfterOpen(
+                status,
+                requiresBuffering,
+                ExternalAudioActive,
+                Audio.IsOpenedRealtime,
+                Audio.Enabled,
+                decoder.VideoStream != null))
+            StartScreamerVASDAudio();
+    }
     private void Decoder_VideoCodecChanged(DecoderBase x)
     {
         Video.Refresh();
@@ -503,14 +523,22 @@ unsafe partial class Player
     /// </summary>
     public void DisableAudioForExternalClock()
     {
-        // Serialize audio thread stop + Enabled/Disable teardown with StartScreamerVASDAudio to close the TOCTOU window.
+        bool enabledChanged;
+        bool shouldDisable;
+        // Serialize audio thread stop + audioEnabled update with StartScreamerVASDAudio to close the TOCTOU window,
+        // then raise notifications and run Audio.Disable() outside lockScreamerVASDAudio to avoid lock-order deadlocks.
         lock (lockScreamerVASDAudio)
         {
+            enabledChanged = Audio.TrySetEnabledField(false);
             StopScreamerVASDAudioLocked();
-            Audio.SetEnabled(false);
-            if (Audio.IsOpenedRealtime)
-                Audio.Disable();
+            shouldDisable = Audio.IsOpenedRealtime;
         }
+
+        if (enabledChanged)
+            Audio.RaiseEnabledChanged();
+
+        if (shouldDisable)
+            Audio.Disable();
     }
 
     static ExternalStreamOpenedArgs CreateExternalStreamArgs(ExternalStream extStream, string error = null)

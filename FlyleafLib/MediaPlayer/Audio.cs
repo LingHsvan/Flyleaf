@@ -341,6 +341,14 @@ public class Audio : NotifyPropertyChanged
         }
     }
     internal void SetEnabled(bool enabled) => Set(ref decoder.audioEnabled, enabled, true, nameof(Enabled));
+    internal bool TrySetEnabledField(bool enabled)
+    {
+        if (decoder.audioEnabled == enabled)
+            return false;
+        decoder.audioEnabled = enabled;
+        return true;
+    }
+    internal void RaiseEnabledChanged() => Raise(nameof(Enabled));
     public void Toggle() => Enabled = !Enabled;
 
     public event EventHandler<AudioFrame> SamplesAdded;
@@ -394,7 +402,12 @@ public class Audio : NotifyPropertyChanged
         get
         {
             lock (locker)
-                return sourceVoice != null ? sourceVoice.State.BuffersQueued : 0u;
+            {
+                if (engineCriticalError || sourceVoice == null)
+                    return 0u;
+                try { return sourceVoice.State.BuffersQueued; }
+                catch { return 0u; }
+            }
         }
     }
 
@@ -404,7 +417,12 @@ public class Audio : NotifyPropertyChanged
         get
         {
             lock (locker)
-                return sourceVoice != null ? sourceVoice.State.SamplesPlayed : 0UL;
+            {
+                if (engineCriticalError || sourceVoice == null)
+                    return 0UL;
+                try { return sourceVoice.State.SamplesPlayed; }
+                catch { return 0UL; }
+            }
         }
     }
 
@@ -478,10 +496,19 @@ public class Audio : NotifyPropertyChanged
             ulong played = 0;
             if (!hadCritical && sourceVoice != null)
             {
-                var st = sourceVoice.State;
-                queued = st.BuffersQueued;
-                played = st.SamplesPlayed;
-                stalled = renderStallDetector.Evaluate(Environment.TickCount64, queued, played);
+                try
+                {
+                    var st = sourceVoice.State;
+                    queued = st.BuffersQueued;
+                    played = st.SamplesPlayed;
+                    stalled = renderStallDetector.Evaluate(Environment.TickCount64, queued, played);
+                }
+                catch (Exception ex)
+                {
+                    hadCritical = true;
+                    engineCriticalError = true;
+                    Volatile.Write(ref lastCriticalError, $"{ex.GetType().Name}: {ex.Message}");
+                }
             }
 
             if (!hadCritical && !stalled)
@@ -588,32 +615,51 @@ public class Audio : NotifyPropertyChanged
         get
         {
             lock (locker)
-                return sourceVoice == null || Mute ? _Volume : (int) ((decimal)sourceVoice.Volume * 100);
+            {
+                if (engineCriticalError || sourceVoice == null || mute)
+                    return _Volume;
+                try { return (int)((decimal)sourceVoice.Volume * 100); }
+                catch { return _Volume; }
+            }
         }
         set
         {
             if (value > Config.Audio.VolumeMax || value < 0)
                 return;
 
-            if (value == 0)
-                Mute = true;
-            else if (Mute)
+            bool volumeChanged;
+            bool muteChanged = false;
+            lock (locker)
             {
-                lock (locker)
-                    _Volume = value;
-                Mute = false;
-            }
-            else
-            {
-                lock (locker)
+                volumeChanged = _Volume != value;
+                _Volume = value;
+
+                if (value == 0)
                 {
-                    _Volume = value;
-                    if (sourceVoice != null && !mute)
-                        sourceVoice.Volume = Math.Max(0, value / 100.0f);
+                    if (!mute)
+                    {
+                        mute = true;
+                        muteChanged = true;
+                    }
+                    if (!engineCriticalError && sourceVoice != null)
+                        try { sourceVoice.Volume = 0; } catch { }
+                }
+                else
+                {
+                    if (mute)
+                    {
+                        mute = false;
+                        muteChanged = true;
+                    }
+                    if (!engineCriticalError && sourceVoice != null)
+                        try { sourceVoice.Volume = Math.Max(0, value / 100.0f); } catch { }
                 }
             }
 
-            Set(ref _Volume, value, false);
+            if (muteChanged)
+                Raise(nameof(Mute));
+            if (volumeChanged)
+                Raise(nameof(Volume));
         }
     }
     int _Volume;
@@ -623,16 +669,20 @@ public class Audio : NotifyPropertyChanged
     /// </summary>
     public bool Mute
     {
-        get => mute;
+        get { lock (locker) return mute; }
         set
         {
+            bool changed;
             lock (locker)
             {
-                if (sourceVoice != null)
-                    sourceVoice.Volume = value ? 0 : _Volume / 100.0f;
+                changed = mute != value;
+                mute = value;
+                if (!engineCriticalError && sourceVoice != null)
+                    try { sourceVoice.Volume = value ? 0 : Math.Max(0, _Volume / 100.0f); } catch { }
             }
 
-            Set(ref mute, value, false);
+            if (changed)
+                Raise(nameof(Mute));
         }
     }
     private bool mute = false;
@@ -1062,6 +1112,9 @@ public class Audio : NotifyPropertyChanged
     [System.Security.SecurityCritical]
     internal void AddSamples(AudioFrame aFrame)
     {
+        EventHandler<AudioFrame> samplesAddedHandler = null;
+        bool submitted = false;
+
         lock (locker) // required for submittedSamples only? (ClearBuffer() can be called during audio decocder circular buffer reallocation)
         {
             try
@@ -1069,10 +1122,10 @@ public class Audio : NotifyPropertyChanged
                 if (aFrame == null)
                     return;
 
-                if (sourceVoice == null)
+                if (sourceVoice == null || engineCriticalError)
                 {
                     EnsureInitializedFromDecoder();
-                    if (sourceVoice == null)
+                    if (sourceVoice == null || engineCriticalError)
                         return;
                 }
 
@@ -1089,12 +1142,13 @@ public class Audio : NotifyPropertyChanged
                 ulong played = sourceVoice.State.SamplesPlayed;
                 if (submittedSamples < played)
                     submittedSamples = played;
-                submittedSamples += (ulong) (aFrame.dataLen / sampleBytes);
-                SamplesAdded?.Invoke(this, aFrame);
+                submittedSamples += (ulong)(aFrame.dataLen / sampleBytes);
 
-                audioBuffer.AudioDataPointer= aFrame.dataPtr;
-                audioBuffer.AudioBytes      = (uint)aFrame.dataLen;
+                audioBuffer.AudioDataPointer = aFrame.dataPtr;
+                audioBuffer.AudioBytes       = (uint)aFrame.dataLen;
                 sourceVoice.SubmitSourceBuffer(audioBuffer);
+                submitted = true;
+                samplesAddedHandler = SamplesAdded;
             }
             catch (Exception e) // Happens on audio device changed/removed
             {
@@ -1104,18 +1158,35 @@ public class Audio : NotifyPropertyChanged
                 ClearBuffer();
             }
         }
+
+        if (submitted && samplesAddedHandler != null)
+        {
+            try { samplesAddedHandler.Invoke(this, aFrame); }
+            catch (Exception e)
+            {
+                if (CanDebug)
+                    player.Log.Debug($"[Audio] SamplesAdded subscriber failed ({e.Message})");
+            }
+        }
     }
     internal long GetBufferedDuration()
     {
         lock (locker)
         {
-            if (sourceVoice == null)
+            if (engineCriticalError || sourceVoice == null)
                 return 0;
 
-            ulong played = sourceVoice.State.SamplesPlayed;
-            return submittedSamples > played
-                ? (long)((submittedSamples - played) * sourceSampleRateTb)
-                : 0;
+            try
+            {
+                ulong played = sourceVoice.State.SamplesPlayed;
+                return submittedSamples > played
+                    ? (long)((submittedSamples - played) * sourceSampleRateTb)
+                    : 0;
+            }
+            catch
+            {
+                return 0;
+            }
         }
     }
     internal long GetDeviceDelay()
@@ -1127,19 +1198,26 @@ public class Audio : NotifyPropertyChanged
          */
         lock (locker)
         {
-            if (xaudio2 == null)
+            if (engineCriticalError || xaudio2 == null)
                 return TimeSpan.FromMilliseconds(40).Ticks;
 
-            var latency = (long) ((xaudio2.PerformanceData.CurrentLatencyInSamples * masterSampleRateTb) - 8_0000);
-            if (latency > TimeSpan.FromMilliseconds(500).Ticks)
+            try
             {
-                #if DEBUG
-                player.Log.Error($"!!! Device Latency nosense -> {TicksToTimeMini(latency)}");
-                #endif
+                var latency = (long)((xaudio2.PerformanceData.CurrentLatencyInSamples * masterSampleRateTb) - 8_0000);
+                if (latency > TimeSpan.FromMilliseconds(500).Ticks)
+                {
+                    #if DEBUG
+                    player.Log.Error($"!!! Device Latency nosense -> {TicksToTimeMini(latency)}");
+                    #endif
+                    return TimeSpan.FromMilliseconds(40).Ticks;
+                }
+
+                return latency;
+            }
+            catch
+            {
                 return TimeSpan.FromMilliseconds(40).Ticks;
             }
-            
-            return latency;
         }
     }
     internal void ClearBuffer()
@@ -1149,10 +1227,25 @@ public class Audio : NotifyPropertyChanged
             if (submittedSamples == 0 || sourceVoice == null)
                 return;
 
-            sourceVoice.Stop();
-            sourceVoice.FlushSourceBuffers();
-            sourceVoice.Start();
-            submittedSamples = sourceVoice.State.SamplesPlayed;
+            if (engineCriticalError)
+            {
+                submittedSamples = 0;
+                return;
+            }
+
+            try
+            {
+                sourceVoice.Stop();
+                sourceVoice.FlushSourceBuffers();
+                sourceVoice.Start();
+                submittedSamples = sourceVoice.State.SamplesPlayed;
+            }
+            catch (Exception e)
+            {
+                submittedSamples = 0;
+                if (CanDebug)
+                    player.Log.Debug($"[Audio] ClearBuffer failed ({e.Message})");
+            }
         }
     }
 

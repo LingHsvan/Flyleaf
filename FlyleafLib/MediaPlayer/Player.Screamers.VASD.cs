@@ -12,6 +12,35 @@ unsafe partial class Player
     readonly object lockScreamerVASDAudio = new();
     volatile bool isScreamerVASDAudio;
     volatile bool stopScreamerVASDAudio;
+    int screamerVASDAudioGen;
+
+    /// <summary>Maximum milliseconds to wait for <c>ScreamerVASDAudio</c> to stop before aborting the wait.</summary>
+    public const int StopAudioScreamerTimeoutMs = 2_000;
+
+    /// <summary>Waits for the audio screamer loop flag to clear within a bounded timeout.</summary>
+    public static bool WaitForAudioScreamerStop(
+        Func<bool> isRunning,
+        Func<long> nowMsProvider,
+        Action<int> sleep,
+        int timeoutMs = StopAudioScreamerTimeoutMs)
+    {
+        if (!isRunning())
+            return true;
+
+        long deadlineMs = nowMsProvider() + Math.Max(0, timeoutMs);
+        while (isRunning())
+        {
+            if (nowMsProvider() >= deadlineMs)
+                return false;
+            sleep(2);
+        }
+
+        return true;
+    }
+
+    /// <summary>Returns whether the active audio stream belongs to a live demuxer.</summary>
+    public static bool IsAudioStreamLive(bool onVideoDemuxer, bool videoDemuxerLive, bool audioDemuxerLive)
+        => onVideoDemuxer ? videoDemuxerLive : audioDemuxerLive;
     volatile IExternalAudioClock externalAudioClock;
     volatile Func<long, bool> externalClockResyncHandler;
     long startTicks, lastSpeedChangeTicks;
@@ -1088,7 +1117,7 @@ unsafe partial class Player
     public static bool ShouldStopAudioScreamerForClockTransition(bool latestIsExternal, bool wasExternalAudio)
         => latestIsExternal != wasExternalAudio;
 
-    void ScreamerVASDAudio()
+    void ScreamerVASDAudio(int gen)
     {
         long bufferTicks, delayTicks, elapsedTicks, waitTicks;
         long desyncMs       = 0;    // use Ms to avoid rescale inaccuracy
@@ -1105,7 +1134,7 @@ unsafe partial class Player
 
         try
         {
-            while (!stopScreamerVASDAudio)
+            while (!stopScreamerVASDAudio && Volatile.Read(ref screamerVASDAudioGen) == gen)
             {
                 if (ExternalAudioActive || !Audio.IsOpenedRealtime || !Audio.Enabled)
                     break;
@@ -1182,7 +1211,11 @@ unsafe partial class Player
                         }
 
                         if (CanDebug) Log.Debug($"[A] Suppressing out-of-range frame ({TicksToTimeMini(waitTicks)})");
-                        if (waitTicks < LARGE_GAP_EARLY && !AudioDemuxer.IsLive && !AudioDemuxer.IsHLSLive)
+                        bool audioLive = IsAudioStreamLive(
+                            AudioDecoder.OnVideoDemuxer,
+                            VideoDemuxer != null && (VideoDemuxer.IsLive || VideoDemuxer.IsHLSLive),
+                            AudioDemuxer != null && (AudioDemuxer.IsLive || AudioDemuxer.IsHLSLive));
+                        if (waitTicks < LARGE_GAP_EARLY && !audioLive)
                         {
                             long liveAudioTargetTicks = startTicks + (long)((elapsedTicks + delayTicks) * effSpeed);
                             if (liveAudioTargetTicks > 0)
@@ -1292,8 +1325,11 @@ unsafe partial class Player
         }
         finally
         {
-            aFrame = null;
-            isScreamerVASDAudio = false;
+            if (Volatile.Read(ref screamerVASDAudioGen) == gen)
+            {
+                aFrame = null;
+                isScreamerVASDAudio = false;
+            }
             Audio.ClearBuffer();
         }
 
@@ -1331,7 +1367,7 @@ unsafe partial class Player
         bool startDemuxerAndDecoder = (!audioDecoderDisposed && !audioDecoderRunning)
             || (!onVideoDemuxer && !audioDemuxerDisposed && !audioDemuxerRunning);
         bool ensureVoice = !audioDeviceReady;
-        bool startScreamer = !requiresBuffering && videoOpened && !screamerAudioRunning;
+        bool startScreamer = !requiresBuffering && videoOpened && !screamerAudioRunning && audioDeviceReady;
         return new EnsureNativeAudioPlan(startDemuxerAndDecoder, ensureVoice, startScreamer);
     }
 
@@ -1388,10 +1424,7 @@ unsafe partial class Player
                 isScreamerVASDAudio && !stopScreamerVASDAudio);
 
             if (lockedPlan.StartAudioScreamer)
-            {
                 StartScreamerVASDAudioLocked();
-                return true;
-            }
 
             return isScreamerVASDAudio && !stopScreamerVASDAudio;
         }
@@ -1436,12 +1469,16 @@ unsafe partial class Player
     }
     void StartScreamerVASDAudioLocked()
     {
-        if (!Audio.IsOpenedRealtime || !Audio.Enabled || ExternalAudioActive)
+        if (!Audio.IsOpenedRealtime || !Audio.Enabled || ExternalAudioActive || !Audio.IsDeviceReady)
             return;
 
-        StopScreamerVASDAudioLocked();
+        if (!StopScreamerVASDAudioLocked())
+            return;
+
+        int gen = Interlocked.Increment(ref screamerVASDAudioGen);
+        stopScreamerVASDAudio = false;
         isScreamerVASDAudio = true;
-        Thread t = new(ScreamerVASDAudio) // try-catch
+        Thread t = new(() => ScreamerVASDAudio(gen)) // try-catch
         {
             #if DEBUG
             Name            = $"[#{PlayerId}] [A] Playback",
@@ -1455,14 +1492,24 @@ unsafe partial class Player
         lock (lockScreamerVASDAudio)
             StopScreamerVASDAudioLocked();
     }
-    void StopScreamerVASDAudioLocked()
+    bool StopScreamerVASDAudioLocked()
     {
         stopScreamerVASDAudio = true;
-        while(isScreamerVASDAudio)
-            Thread.Sleep(2);
+        bool stopped = WaitForAudioScreamerStop(
+            () => isScreamerVASDAudio,
+            () => Environment.TickCount64,
+            Thread.Sleep,
+            StopAudioScreamerTimeoutMs);
+
+        if (!stopped)
+        {
+            Log.Warn($"[A] StopScreamerVASDAudio timed out after {StopAudioScreamerTimeoutMs}ms; keeping stop signal active");
+            return false;
+        }
 
         aFrame = null;
         stopScreamerVASDAudio = false;
+        return true;
     }
 
     #region Frame Statistics
