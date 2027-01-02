@@ -1,4 +1,6 @@
 ﻿using FlyleafLib.MediaFramework.MediaDecoder;
+using FlyleafLib.MediaFramework.MediaDemuxer;
+using FlyleafLib.MediaFramework.MediaFrame;
 using FlyleafLib.MediaFramework.MediaPlaylist;
 using FlyleafLib.MediaFramework.MediaStream;
 
@@ -690,6 +692,477 @@ unsafe partial class Player
         }
     }
 
+    int videoHotSwitchActive;
+
+    /// <summary>
+    /// Prebuffers <paramref name="extVideo"/> on a staging demuxer without interrupting playback, then
+    /// atomically swaps <see cref="VideoDemuxer"/> and <see cref="VideoDecoder"/> while keeping audio
+    /// and the active master clock untouched.
+    /// </summary>
+    public unsafe VideoHotSwitchResult HotSwitchVideoStream(ExternalVideoStream extVideo, CancellationToken cancellationToken = default)
+    {
+        if (extVideo == null || string.IsNullOrWhiteSpace(extVideo.Url))
+            return VideoHotSwitchResult.Ineligible;
+        if (cancellationToken.IsCancellationRequested)
+            return VideoHotSwitchResult.Cancelled;
+
+        if (!IsEligibleForVideoHotSwitch())
+            return VideoHotSwitchResult.Ineligible;
+
+        while (Interlocked.CompareExchange(ref videoHotSwitchActive, 1, 0) != 0)
+        {
+            if (cancellationToken.IsCancellationRequested || IsDisposed)
+                return VideoHotSwitchResult.Cancelled;
+            Thread.Sleep(10);
+        }
+
+        Demuxer stagingDemuxer = null;
+        try
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return VideoHotSwitchResult.Cancelled;
+            if (!IsEligibleForVideoHotSwitch())
+                return VideoHotSwitchResult.Ineligible;
+
+            // Phase 1: lock-free background open, keyframe planning, and prebuffering.
+            stagingDemuxer = new Demuxer(Config.Demuxer, MediaType.Video, PlayerId, useAVSPackets: true, synchronizeCollections: false);
+            stagingDemuxer.Interrupter.OperationCancellation = cancellationToken;
+
+            var formatOptions = decoder.BuildInputFormatOptions(stagingDemuxer, extVideo, extVideo.Cookies);
+            var openErr = stagingDemuxer.Open(extVideo.Url, null, formatOptions);
+            if (cancellationToken.IsCancellationRequested)
+                return VideoHotSwitchResult.Cancelled;
+            if (openErr != null)
+            {
+                if (CanWarn) Log.Warn($"[VideoHotSwitch] Staging open failed: {openErr}");
+                return VideoHotSwitchResult.Failed;
+            }
+
+            if (stagingDemuxer.IsLive || stagingDemuxer.IsHLSLive)
+                return VideoHotSwitchResult.Ineligible;
+
+            foreach (var embStream in stagingDemuxer.VideoStreams)
+                embStream.ExternalStream = extVideo;
+
+            var stagingVideo = decoder.SuggestVideo(stagingDemuxer.VideoStreams);
+            if (stagingVideo == null)
+                return VideoHotSwitchResult.Failed;
+
+            stagingDemuxer.EnableStream(stagingVideo);
+
+            const int maxRelocations = 2;
+            const long minForwardPrebufferTicks = 1_500L * 10_000;
+            const long tailGuardTicks = 2_000L * 10_000;
+            const long pausedPrebufferTicks = 500L * 10_000;
+            const long maxBackwardPrebufferTicks = 6_000L * 10_000;
+
+            for (int attempt = 0; attempt <= maxRelocations; attempt++)
+            {
+                if (cancellationToken.IsCancellationRequested || IsDisposed)
+                    return VideoHotSwitchResult.Cancelled;
+                if (status is not (Status.Playing or Status.Paused) || taskOpenAsyncRuns)
+                    return VideoHotSwitchResult.Cancelled;
+
+                int genBefore = Volatile.Read(ref seekGeneration);
+                bool isPlayingNow = status == Status.Playing;
+                long curTimeTicks = Math.Max(0, Volatile.Read(ref curTime));
+                long durationTicks = duration > 0 ? duration : stagingDemuxer.Duration;
+                double curSpeed = double.IsFinite(speed) && speed > 0 ? speed : 1.0;
+                long leadTicks = Demuxer.ComputeStagingLeadTicks(curSpeed);
+                bool tryForward = isPlayingNow && (durationTicks <= 0 || curTimeTicks + leadTicks < durationTicks - tailGuardTicks);
+                bool alignedOnForwardKeyframe = false;
+
+                if (tryForward)
+                {
+                    long fwdTargetTicks = stagingDemuxer.StartTime + curTimeTicks + leadTicks;
+                    int sret = stagingDemuxer.Seek(fwdTargetTicks, forward: true, streamIndex: -1, cancellationToken: cancellationToken, failure: out _);
+                    if (cancellationToken.IsCancellationRequested)
+                        return VideoHotSwitchResult.Cancelled;
+
+                    if (sret >= 0)
+                    {
+                        if (!PrebufferStaging(stagingDemuxer, minForwardPrebufferTicks, genBefore, cancellationToken, out var prebufResult))
+                            return prebufResult;
+
+                        if (Volatile.Read(ref seekGeneration) != genBefore)
+                        {
+                            if (attempt < maxRelocations) continue;
+                            return VideoHotSwitchResult.Cancelled;
+                        }
+
+                        var firstPkt = stagingDemuxer.VideoPackets.Peek();
+                        long keyPtsTicks = -1;
+                        if (firstPkt != null)
+                        {
+                            long rawPts = firstPkt->pts != NoTs ? firstPkt->pts : firstPkt->dts;
+                            if (rawPts != NoTs)
+                                keyPtsTicks = (long)(rawPts * stagingVideo.Timebase) - stagingDemuxer.StartTime;
+                        }
+
+                        long liveCurTicks = Math.Max(0, Volatile.Read(ref curTime));
+                        if (firstPkt != null && Demuxer.ShouldWaitForForwardKeyframe(keyPtsTicks, liveCurTicks, curSpeed))
+                        {
+                            long commitLeadTicks = (long)(Demuxer.MinForwardKeyframeWaitTicks * curSpeed);
+                            bool waitBroken = false;
+                            while (true)
+                            {
+                                if (cancellationToken.IsCancellationRequested || IsDisposed)
+                                    return VideoHotSwitchResult.Cancelled;
+                                if (status == Status.Paused)
+                                {
+                                    waitBroken = true;
+                                    break;
+                                }
+                                if (status != Status.Playing || taskOpenAsyncRuns)
+                                    return VideoHotSwitchResult.Cancelled;
+                                if (Volatile.Read(ref seekGeneration) != genBefore)
+                                {
+                                    waitBroken = true;
+                                    break;
+                                }
+
+                                curSpeed = double.IsFinite(speed) && speed > 0 ? speed : 1.0;
+                                commitLeadTicks = (long)(Demuxer.MinForwardKeyframeWaitTicks * curSpeed);
+                                liveCurTicks = Math.Max(0, Volatile.Read(ref curTime));
+                                if (liveCurTicks >= keyPtsTicks - commitLeadTicks)
+                                    break;
+
+                                Thread.Sleep(15);
+                            }
+
+                            if (waitBroken)
+                            {
+                                if (Volatile.Read(ref seekGeneration) != genBefore)
+                                {
+                                    if (attempt < maxRelocations) continue;
+                                    return VideoHotSwitchResult.Cancelled;
+                                }
+                                // Transitioned to paused while waiting for the forward keyframe; fall back to backward seek below.
+                                isPlayingNow = status == Status.Playing;
+                            }
+                            else
+                            {
+                                alignedOnForwardKeyframe = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!alignedOnForwardKeyframe)
+                {
+                    curTimeTicks = Math.Max(0, Volatile.Read(ref curTime));
+                    long backTargetTicks = stagingDemuxer.StartTime + curTimeTicks;
+                    int sret = stagingDemuxer.Seek(backTargetTicks, forward: false, streamIndex: -1, cancellationToken: cancellationToken, failure: out _);
+                    if (cancellationToken.IsCancellationRequested)
+                        return VideoHotSwitchResult.Cancelled;
+                    if (sret < 0)
+                        return VideoHotSwitchResult.Failed;
+
+                    long firstPktPts = -1;
+                    var prePeek = stagingDemuxer.VideoPackets.Peek();
+                    if (prePeek != null)
+                    {
+                        long rawPts = prePeek->pts != NoTs ? prePeek->pts : prePeek->dts;
+                        if (rawPts != NoTs)
+                            firstPktPts = (long)(rawPts * stagingVideo.Timebase) - stagingDemuxer.StartTime;
+                    }
+
+                    long gopGapTicks = firstPktPts >= 0 && curTimeTicks > firstPktPts ? curTimeTicks - firstPktPts : 0;
+                    long desiredTail = isPlayingNow ? minForwardPrebufferTicks : pausedPrebufferTicks;
+                    long desiredBuffer = Math.Clamp(gopGapTicks + desiredTail, desiredTail, maxBackwardPrebufferTicks);
+
+                    if (!PrebufferStaging(stagingDemuxer, desiredBuffer, genBefore, cancellationToken, out var prebufResult))
+                        return prebufResult;
+
+                    if (Volatile.Read(ref seekGeneration) != genBefore)
+                    {
+                        if (attempt < maxRelocations) continue;
+                        return VideoHotSwitchResult.Cancelled;
+                    }
+                }
+
+                // Phase 2: millisecond-level atomic swap (zero network I/O, audio pipeline untouched).
+                bool retryForSeek = false;
+                lock (seeks)
+                {
+                    if (taskSeekRuns || !seeks.IsEmpty)
+                        retryForSeek = true;
+                }
+                if (retryForSeek || Volatile.Read(ref seekGeneration) != genBefore)
+                {
+                    if (attempt < maxRelocations) continue;
+                    return VideoHotSwitchResult.Cancelled;
+                }
+
+                if (cancellationToken.IsCancellationRequested || IsDisposed || taskOpenAsyncRuns)
+                    return VideoHotSwitchResult.Cancelled;
+
+                bool commitAsPlaying;
+                lock (lockActions)
+                {
+                    if (cancellationToken.IsCancellationRequested || IsDisposed || taskOpenAsyncRuns)
+                        return VideoHotSwitchResult.Cancelled;
+                    if (status is not (Status.Playing or Status.Paused))
+                        return VideoHotSwitchResult.Cancelled;
+                    commitAsPlaying = status == Status.Playing;
+                }
+
+                if (commitAsPlaying)
+                {
+                    var oldExtVideo = Playlist?.Selected?.ExternalVideoStream;
+                    bool committed = false;
+                    bool adopted = false;
+                    videoHotSwitchCommitted = false;
+                    videoHotSwitchAck.Reset();
+                    videoHotSwitchDone.Reset();
+                    videoHotSwitchPending = true;
+                    try
+                    {
+                        if (!videoHotSwitchAck.Wait(300) && taskPlayRuns)
+                        {
+                            if (CanWarn) Log.Warn("[VideoHotSwitch] Timed out waiting for playback thread barrier ack");
+                            return VideoHotSwitchResult.Failed;
+                        }
+
+                        if (cancellationToken.IsCancellationRequested || IsDisposed || status != Status.Playing || taskOpenAsyncRuns)
+                            return VideoHotSwitchResult.Cancelled;
+
+                        lock (seeks)
+                        {
+                            if (taskSeekRuns || !seeks.IsEmpty)
+                                return VideoHotSwitchResult.Cancelled;
+                        }
+
+                        VideoDecoder.Pause();
+                        VideoDemuxer.Pause();
+                        var oldVideoStream = VideoDemuxer.VideoStream;
+                        VideoDecoder.Dispose(); // Never call ClearScreen during hot swap.
+
+                        lock (VideoDemuxer.lockActions)
+                        lock (VideoDemuxer.lockFmtCtx)
+                            adopted = VideoDemuxer.AdoptFrom(stagingDemuxer);
+
+                        if (!adopted)
+                        {
+                            if (oldVideoStream != null && !VideoDemuxer.Disposed)
+                                VideoDecoder.Open(oldVideoStream);
+                            return VideoHotSwitchResult.Failed;
+                        }
+
+                        if (!VideoDecoder.Open(VideoDemuxer.VideoStream))
+                            return VideoHotSwitchResult.Failed;
+
+                        VideoDecoder.Speed = speed;
+                        VideoDemuxer.Start();
+                        VideoDecoder.Start();
+
+                        long catchupDeadlineMs = Environment.TickCount64 + 400;
+                        while (Environment.TickCount64 < catchupDeadlineMs)
+                        {
+                            if (cancellationToken.IsCancellationRequested || IsDisposed || status != Status.Playing)
+                                break;
+
+                            var nextFrame = vFrames.PeekNext();
+                            if (nextFrame != null)
+                            {
+                                long liveNow = Math.Max(0, Volatile.Read(ref curTime));
+                                long minKeep = liveNow - 60L * 10_000;
+                                if (nextFrame.Timestamp < minKeep && Environment.TickCount64 < catchupDeadlineMs - 40)
+                                {
+                                    vFrames.TryDequeue(out _);
+                                    continue;
+                                }
+                                break;
+                            }
+
+                            if (VideoDecoder.Status == MediaFramework.Status.Ended)
+                                break;
+
+                            Thread.Sleep(2);
+                        }
+
+                        committed = true;
+                    }
+                    finally
+                    {
+                        videoHotSwitchCommitted = committed;
+                        videoHotSwitchPending = false;
+                        videoHotSwitchDone.Set();
+                    }
+
+                    if (!committed)
+                        return VideoHotSwitchResult.Failed;
+
+                    FinalizeVideoHotSwitch(extVideo, oldExtVideo);
+                    return VideoHotSwitchResult.Succeeded;
+                }
+                else
+                {
+                    var oldExtVideo = Playlist?.Selected?.ExternalVideoStream;
+                    long targetTicks = Math.Max(0, Volatile.Read(ref curTime));
+                    bool renderIdleStopped = false;
+                    bool committed = false;
+                    try
+                    {
+                        Renderer.RenderIdleStop();
+                        renderIdleStopped = true;
+
+                        if (cancellationToken.IsCancellationRequested || IsDisposed || status != Status.Paused || taskOpenAsyncRuns)
+                            return VideoHotSwitchResult.Cancelled;
+
+                        lock (seeks)
+                        {
+                            if (taskSeekRuns || !seeks.IsEmpty)
+                                return VideoHotSwitchResult.Cancelled;
+                        }
+
+                        VideoDecoder.Pause();
+                        VideoDemuxer.Pause();
+                        VideoDecoder.Dispose(); // Never call ClearScreen during hot swap.
+
+                        bool adopted;
+                        lock (VideoDemuxer.lockActions)
+                        lock (VideoDemuxer.lockFmtCtx)
+                            adopted = VideoDemuxer.AdoptFrom(stagingDemuxer);
+
+                        if (!adopted)
+                            return VideoHotSwitchResult.Failed;
+
+                        if (!VideoDecoder.Open(VideoDemuxer.VideoStream))
+                            return VideoHotSwitchResult.Failed;
+
+                        VideoDecoder.Speed = speed;
+
+                        if (decoder.GetVideoFrame(targetTicks, cancellationToken, out _) >= 0 && vFrames.PeekNext() is { } upgraded)
+                        {
+                            vFrames.TryDequeue(out _);
+                            Renderer.RenderRequest(upgraded);
+                        }
+                        else
+                        {
+                            ShowOneFrame();
+                        }
+
+                        VideoDemuxer.Start();
+                        VideoDecoder.Start();
+                        decoder.PauseOnQueueFull();
+                        committed = true;
+                    }
+                    finally
+                    {
+                        if (renderIdleStopped)
+                            Renderer.RenderIdleStart(true);
+                    }
+
+                    if (!committed)
+                        return VideoHotSwitchResult.Failed;
+
+                    FinalizeVideoHotSwitch(extVideo, oldExtVideo);
+                    return VideoHotSwitchResult.Succeeded;
+                }
+            }
+
+            return VideoHotSwitchResult.Cancelled;
+        }
+        catch (Exception ex)
+        {
+            if (CanWarn) Log.Warn($"[VideoHotSwitch] Unexpected error: {ex.Message}");
+            return cancellationToken.IsCancellationRequested ? VideoHotSwitchResult.Cancelled : VideoHotSwitchResult.Failed;
+        }
+        finally
+        {
+            stagingDemuxer?.Dispose();
+            Interlocked.Exchange(ref videoHotSwitchActive, 0);
+        }
+    }
+
+    bool IsEligibleForVideoHotSwitch()
+        => !IsDisposed
+           && Video.IsOpened
+           && VideoDemuxer != null
+           && !VideoDemuxer.Disposed
+           && !VideoDemuxer.IsLive
+           && !VideoDemuxer.IsHLSLive
+           && !AudioDecoder.OnVideoDemuxer
+           && !SubtitlesDecoder.OnVideoDemuxer
+           && !DataDecoder.OnVideoDemuxer
+           && status is Status.Playing or Status.Paused
+           && !ReversePlayback
+           && !Config.Playback.ZeroLatency
+           && !taskOpenAsyncRuns;
+
+    bool PrebufferStaging(
+        Demuxer staging,
+        long minBufferedTicks,
+        int genBefore,
+        CancellationToken cancellationToken,
+        out VideoHotSwitchResult failureResult)
+    {
+        failureResult = VideoHotSwitchResult.Succeeded;
+        staging.Start();
+
+        long deadlineMs = Environment.TickCount64 + 8_000;
+        while (Environment.TickCount64 < deadlineMs)
+        {
+            if (cancellationToken.IsCancellationRequested || IsDisposed)
+            {
+                staging.Pause();
+                failureResult = VideoHotSwitchResult.Cancelled;
+                return false;
+            }
+            if (Volatile.Read(ref seekGeneration) != genBefore)
+            {
+                staging.Pause();
+                return true;
+            }
+            if (staging.BufferedDuration >= minBufferedTicks
+                || staging.Status is MediaFramework.Status.Ended or MediaFramework.Status.QueueFull
+                || !staging.IsRunning)
+                break;
+
+            Thread.Sleep(15);
+        }
+
+        staging.Pause();
+        if (cancellationToken.IsCancellationRequested || IsDisposed)
+        {
+            failureResult = VideoHotSwitchResult.Cancelled;
+            return false;
+        }
+        if (staging.ReadFailure != null || staging.VideoPackets.IsEmpty)
+        {
+            failureResult = VideoHotSwitchResult.Failed;
+            return false;
+        }
+        if (staging.BufferedDuration < minBufferedTicks
+            && staging.Status is not (MediaFramework.Status.Ended or MediaFramework.Status.QueueFull))
+        {
+            failureResult = VideoHotSwitchResult.Failed;
+            return false;
+        }
+
+        return true;
+    }
+
+    void FinalizeVideoHotSwitch(ExternalVideoStream extVideo, ExternalVideoStream oldExtVideo)
+    {
+        if (oldExtVideo != null && !ReferenceEquals(oldExtVideo, extVideo))
+            oldExtVideo.Enabled = false;
+        extVideo.Enabled = true;
+
+        if (Playlist?.Selected != null)
+            Playlist.Selected.ExternalVideoStream = extVideo;
+        if (VideoDemuxer.Duration > 0 && duration != VideoDemuxer.Duration)
+        {
+            duration = VideoDemuxer.Duration;
+            UI(() => Duration = duration);
+        }
+
+        Video.Refresh();
+        UIAll();
+        OnOpenExternalVideoStreamCompleted(new OpenExternalVideoStreamCompletedArgs(extVideo, oldExtVideo));
+    }
+
     /// <summary>
     /// Opens an external stream (audio/subtitles/video) without blocking
     /// You can get the results from <see cref="OpenExternalAudioStreamCompleted"/>, <see cref="OpenExternalVideoStreamCompleted"/>, <see cref="OpenExternalSubtitlesStreamCompleted"/>
@@ -1181,6 +1654,14 @@ unsafe partial class Player
     ConcurrentStack<OpenAsyncData> openAudio    = new();
     ConcurrentStack<OpenAsyncData> openSubtitles= new();
     #endregion
+}
+
+public enum VideoHotSwitchResult
+{
+    Succeeded,
+    Ineligible,
+    Cancelled,
+    Failed,
 }
 
 public class OpeningArgs

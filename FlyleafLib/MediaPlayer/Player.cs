@@ -428,8 +428,10 @@ public unsafe partial class Player : NotifyPropertyChanged, IDisposable
 
     volatile bool taskSeekRuns;
     volatile bool taskPlayRuns;
-    bool taskOpenAsyncRuns;
+    volatile bool taskOpenAsyncRuns;
     int playRequestId;
+    int seekGeneration;
+    internal int SeekGeneration => Volatile.Read(ref seekGeneration);
 
     readonly ConcurrentStack<SeekData>   seeks      = new();
     readonly ConcurrentQueue<Action>     UIActions  = new();

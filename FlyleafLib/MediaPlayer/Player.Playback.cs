@@ -361,6 +361,7 @@ partial class Player
                 return;
 
             _CurTime = curTime = ms * (long)10000;
+            Interlocked.Increment(ref seekGeneration);
             var version = Interlocked.Increment(ref seekRequestVersion);
             bool showDragFrame = mode == SeekMode.Drag && Video.IsOpened && !ReversePlayback;
             latestSeekRequest = new SeekData(ms, forward, accurate, version, OpenCancellationVersion, showDragFrame, chapter);

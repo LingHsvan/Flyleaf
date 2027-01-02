@@ -1005,6 +1005,63 @@ public partial class DecoderContext
         return error;
     }
 
+    internal Dictionary<string, string> BuildInputFormatOptions(Demuxer demuxer, DemuxerInput demuxerInput, string cookies = null)
+    {
+        Dictionary<string, string> formatOpt = null;
+        if (Playlist.InputType == InputType.Web)
+        {
+            // HTTP request options belong to this input, not the saved configuration.
+            var savedOptions = demuxer.Config.GetFormatOptPtr(demuxer.Type);
+            formatOpt = savedOptions == null ? [] : new(savedOptions, savedOptions.Comparer);
+
+            if (demuxerInput.FormatOpt != null)
+                foreach (var opt in demuxerInput.FormatOpt)
+                    formatOpt[opt.Key] = opt.Value;
+
+            if (demuxerInput.Referrer != null)
+                formatOpt["referer"] = demuxerInput.Referrer;
+
+            var headers = new StringBuilder();
+
+            // User-Agent anti-bot (make sure last in ffmpeg headers) | when using user_agent option ffmpeg will put it first so pass in headers instead
+            string userAgent = null;
+
+            if (demuxerInput.HTTPHeaders != null)
+            {
+                foreach (var header in demuxerInput.HTTPHeaders)
+                {
+                    if (header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase))
+                        userAgent = header.Value;
+                    else
+                        headers.Append(header.Key).Append(": ").Append(header.Value).Append("\r\n");
+                }
+            }
+
+            if (string.IsNullOrEmpty(userAgent))
+                formatOpt.TryGetValue("user_agent", out userAgent);
+
+            if (!string.IsNullOrEmpty(userAgent))
+                headers.Append("User-Agent: ").Append(userAgent).Append("\r\n");
+
+            if (headers.Length > 0)
+                formatOpt["headers"] = headers.ToString();
+        }
+        else if (demuxerInput.FormatOpt != null)
+        {
+            formatOpt = new(demuxerInput.FormatOpt);
+        }
+
+        if (formatOpt != null && cookies != null)
+        {
+            if (cookies.Length == 0)
+                formatOpt.Remove("cookies");
+            else
+                formatOpt["cookies"] = cookies;
+        }
+
+        return formatOpt;
+    }
+
     public string OpenDemuxerInput(Demuxer demuxer, DemuxerInput demuxerInput)
     {
         OpenedPlugin?.OnBuffering();
@@ -1056,43 +1113,7 @@ public partial class DecoderContext
         try
         {
             if (Playlist.InputType == InputType.Web)
-            {
-                // HTTP request options belong to this input, not the saved configuration.
-                var savedOptions = demuxer.Config.GetFormatOptPtr(demuxer.Type);
-                formatOpt = savedOptions == null ? [] : new(savedOptions, savedOptions.Comparer);
-
-                if (demuxerInput.FormatOpt != null)
-                    foreach (var opt in demuxerInput.FormatOpt)
-                        formatOpt[opt.Key] = opt.Value;
-
-                if (demuxerInput.Referrer != null)
-                    formatOpt["referer"] = demuxerInput.Referrer;
-
-                var headers = new StringBuilder();
-
-                // User-Agent anti-bot (make sure last in ffmpeg headers) | when using user_agent option ffmpeg will put it first so pass in headers instead
-                string userAgent = null;
-
-                if (demuxerInput.HTTPHeaders != null)
-                {
-                    foreach (var header in demuxerInput.HTTPHeaders)
-                    {
-                        if (header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase))
-                            userAgent = header.Value;
-                        else
-                            headers.Append(header.Key).Append(": ").Append(header.Value).Append("\r\n");
-                    }
-                }
-
-                if (string.IsNullOrEmpty(userAgent))
-                    formatOpt.TryGetValue("user_agent", out userAgent);
-
-                if (!string.IsNullOrEmpty(userAgent))
-                    headers.Append("User-Agent: ").Append(userAgent).Append("\r\n");
-
-                if (headers.Length > 0)
-                    formatOpt["headers"] = headers.ToString();
-            }
+                formatOpt = BuildInputFormatOptions(demuxer, demuxerInput);
 
             // Open Demuxer Input
             if (demuxerInput.Url != null)

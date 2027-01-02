@@ -12,7 +12,10 @@ public unsafe partial class Renderer
     internal ID3D11Texture2D        ffTexture, ffTextureFEL; // required from videostream?
     internal Texture2DDescription   ffTextureDesc, ffTextureDescFEL;
     internal FFFramesInfo           ffFramesInfo = new();
-    internal class FFFramesInfo { public AVCodecID CodecId; public int CodedWidth; public int CodedHeight; }
+    internal class FFFramesInfo { public AVCodecID CodecId; public int CodedWidth; public int CodedHeight; public AVPixelFormat SwPixFmt; }
+
+    internal static bool RequiresHWFramesReallocForSwPixFmt(FFFramesInfo info, AVPixelFormat nextSwPixFmt)
+        => info == null || info.SwPixFmt != nextSwPixFmt;
 
     void FFmpegSetup()
     {   /* Creates FFDevice which holds our Device/Context and VideoDevice/VideoContext (extra refs)
@@ -85,6 +88,7 @@ public unsafe partial class Renderer
             if ((ret = avcodec_get_hw_frames_parameters(codecCtx, ffDevice, VideoDecoder.HW_PIX_FMT, ptr)) != 0)
             {
                 ffFramesInfo.CodecId = AVCodecID.None;
+                ffFramesInfo.SwPixFmt = AVPixelFormat.None;
                 Log.Error($"{FFmpegEngine.ErrorCodeToMsg(ret)} ({ret})");
                 return false;
             }
@@ -97,6 +101,7 @@ public unsafe partial class Renderer
         if ((ret = av_hwframe_ctx_init(ffFrames)) != 0)
         {
             ffFramesInfo.CodecId = AVCodecID.None;
+            ffFramesInfo.SwPixFmt = AVPixelFormat.None;
             Log.Error($"{FFmpegEngine.ErrorCodeToMsg(ret)} ({ret})");
             return false;
         }
@@ -115,6 +120,7 @@ public unsafe partial class Renderer
         ffFramesInfo.CodecId    = codecCtx->codec_id;
         ffFramesInfo.CodedWidth = codecCtx->coded_width;
         ffFramesInfo.CodedHeight= codecCtx->coded_height;
+        ffFramesInfo.SwPixFmt   = codecCtx->sw_pix_fmt;
 
         if (CanDebug) Log.Debug($"HW frames allocated ({framesCtx->initial_pool_size})");
 
@@ -178,10 +184,17 @@ public unsafe partial class Renderer
         var codecId     = codecCtx->codec_id;
         var codedWidth  = codecCtx->coded_width;
         var codedHeight = codecCtx->coded_height;
+        var swPixFmt    = codecCtx->sw_pix_fmt;
+
+        // Same-resolution 8-bit SDR (NV12) vs 10-bit HDR/DV (P010) share alignment and array size
+        // but require distinct DXGI texture formats, so never reuse the pool across sw_pix_fmt changes.
+        if (RequiresHWFramesReallocForSwPixFmt(ffFramesInfo, swPixFmt))
+            return true;
 
         if (ffFramesInfo.CodecId        == codecId      &&
             ffFramesInfo.CodedWidth     == codedWidth   &&
-            ffFramesInfo.CodedHeight    == codedHeight)
+            ffFramesInfo.CodedHeight    == codedHeight  &&
+            ffFramesInfo.SwPixFmt       == swPixFmt)
             return false;
 
         // https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/dxva2.c#L593
@@ -219,6 +232,8 @@ public unsafe partial class Renderer
             av_buffer_unref(ref ffFrames);
             ffFrames = null;
         }
+        ffFramesInfo.CodecId = AVCodecID.None;
+        ffFramesInfo.SwPixFmt = AVPixelFormat.None;
 
         if (ffTexture != null)
         {

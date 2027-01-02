@@ -254,6 +254,202 @@ public unsafe partial class Demuxer : RunThreadBase
             }
         }
     }
+    internal const long BaseStagingLeadTicks = 800L * 10_000;
+    internal const long MinStagingLeadTicks = 600L * 10_000;
+    internal const long MaxStagingLeadTicks = 2_000L * 10_000;
+    internal const long MaxForwardKeyframeWaitMs = 5_500;
+    internal const long MinForwardKeyframeWaitTicks = 120L * 10_000;
+
+    internal static long ComputeStagingLeadTicks(double speed)
+    {
+        double effSpeed = double.IsFinite(speed) && speed > 0 ? speed : 1.0;
+        long leadTicks = (long)Math.Round(BaseStagingLeadTicks * effSpeed);
+        return Math.Clamp(leadTicks, MinStagingLeadTicks, MaxStagingLeadTicks);
+    }
+
+    internal static bool ShouldWaitForForwardKeyframe(long keyPtsTicks, long curTimeTicks, double speed)
+    {
+        if (keyPtsTicks <= curTimeTicks)
+            return false;
+
+        double effSpeed = double.IsFinite(speed) && speed > 0 ? speed : 1.0;
+        long wallAheadTicks = (long)((keyPtsTicks - curTimeTicks) / effSpeed);
+        return wallAheadTicks > 0 && wallAheadTicks <= MaxForwardKeyframeWaitMs * 10_000L;
+    }
+
+    /// <summary>
+    /// Transfers the opened native format context, stream metadata, and prebuffered video packets
+    /// from a paused <paramref name="staging"/> demuxer into <c>this</c>, keeping <c>this</c> and
+    /// <see cref="VideoPackets"/> references intact. Caller must hold <c>this.lockActions</c> and
+    /// <c>this.lockFmtCtx</c> with <c>this</c> paused.
+    /// </summary>
+    internal bool AdoptFrom(Demuxer staging)
+    {
+        if (staging == null || ReferenceEquals(this, staging))
+            return false;
+
+        if (staging.Disposed || staging.fmtCtx == null || staging.VideoStream == null)
+            return false;
+
+        if (IsRunning)
+            Stop();
+        if (staging.IsRunning)
+            staging.Stop();
+
+        lock (staging.lockActions)
+        lock (staging.lockFmtCtx)
+        {
+            if (staging.Disposed || staging.fmtCtx == null || staging.VideoStream == null)
+                return false;
+
+            ResetHLSLive();
+
+            lock (lockStreams)
+            {
+                AudioStreams.Clear();
+                VideoStreams.Clear();
+                SubtitlesStreams.Clear();
+                DataStreams.Clear();
+                Programs.Clear();
+                Chapters.Clear();
+            }
+            EnabledStreams.Clear();
+            AudioStream = null;
+            VideoStream = null;
+            SubtitlesStream = null;
+            DataStream = null;
+            AVStreamToStream = [];
+            queryParams = null;
+            queryCachedBytes = null;
+            ioopenDefault = null;
+            ReadFailure = null;
+            audioPtsGuard.Reset();
+
+            DisposePackets();
+
+            if (fmtCtx != null)
+            {
+                Interrupter.CloseRequest();
+                fixed (AVFormatContext** ptr = &fmtCtx) { avformat_close_input(ptr); fmtCtx = null; }
+            }
+
+            if (avoptCopy != null) fixed (AVDictionary** ptr = &avoptCopy) av_dict_free(ptr);
+            if (packet != null) fixed (AVPacket** ptr = &packet) av_packet_free(ptr);
+
+            CustomIOContext.Dispose();
+
+            // Transfer native ownership and clear pointers on staging so staging.Dispose() becomes a no-op.
+            fmtCtx = staging.fmtCtx;
+            staging.fmtCtx = null;
+
+            packet = staging.packet;
+            staging.packet = null;
+
+            avoptCopy = staging.avoptCopy;
+            staging.avoptCopy = null;
+
+            queryParams = staging.queryParams;
+            staging.queryParams = null;
+
+            queryCachedBytes = staging.queryCachedBytes;
+            staging.queryCachedBytes = null;
+
+            ioopenDefault = staging.ioopenDefault;
+            staging.ioopenDefault = null;
+
+            if (Config.AllowInterrupts)
+                fmtCtx->interrupt_callback.callback = Interrupter.interruptClbk;
+            if (Config.FormatOptToUnderlying && ioopenDefault != null)
+                fmtCtx->io_open = ioopen;
+
+            Url = staging.Url;
+            Name = staging.Name;
+            LongName = staging.LongName;
+            Extensions = staging.Extensions;
+            Extension = staging.Extension;
+            StartTime = staging.StartTime;
+            StartRealTime = staging.StartRealTime;
+            Duration = staging.Duration;
+            Metadata = staging.Metadata ?? [];
+            IsLive = staging.IsLive;
+            IsHLSLive = staging.IsHLSLive;
+            analyzed = staging.analyzed;
+            lastSeekTime = staging.lastSeekTime;
+            lastVideoPacketPts = staging.lastVideoPacketPts;
+            videoPtsGuard = staging.videoPtsGuard;
+            allowReadInterrupts = staging.allowReadInterrupts;
+
+            staging.Metadata = [];
+            staging.Url = null;
+            staging.analyzed = false;
+            staging.lastSeekTime = 0;
+            staging.lastVideoPacketPts = NoTs;
+            staging.videoPtsGuard.Reset();
+            staging.audioPtsGuard.Reset();
+            staging.Interrupter.OperationCancellation = default;
+
+            lock (staging.lockStreams)
+            lock (lockStreams)
+            {
+                foreach (var s in staging.Programs) Programs.Add(s);
+                foreach (var s in staging.AudioStreams) AudioStreams.Add(s);
+                foreach (var s in staging.VideoStreams) VideoStreams.Add(s);
+                foreach (var s in staging.SubtitlesStreams) SubtitlesStreams.Add(s);
+                foreach (var s in staging.DataStreams) DataStreams.Add(s);
+                foreach (var s in staging.Chapters) Chapters.Add(s);
+
+                staging.Programs.Clear();
+                staging.AudioStreams.Clear();
+                staging.VideoStreams.Clear();
+                staging.SubtitlesStreams.Clear();
+                staging.DataStreams.Clear();
+                staging.Chapters.Clear();
+            }
+
+            if (staging.AVStreamToStream != null)
+            {
+                foreach (var kv in staging.AVStreamToStream)
+                {
+                    kv.Value.Demuxer = this;
+                    AVStreamToStream[kv.Key] = kv.Value;
+                }
+                staging.AVStreamToStream.Clear();
+            }
+
+            EnabledStreams.AddRange(staging.EnabledStreams);
+            staging.EnabledStreams.Clear();
+
+            VideoStream = staging.VideoStream;
+            staging.VideoStream = null;
+            staging.AudioStream = null;
+            staging.SubtitlesStream = null;
+            staging.DataStream = null;
+
+            VideoPackets.frameDuration = VideoStream.FrameDuration > 0
+                ? VideoStream.FrameDuration
+                : 30 * 1000 * 10000;
+            if (UseAVSPackets)
+                CurPackets = VideoPackets;
+
+            // Zero-copy packet move; never call staging.DisposePackets() or Clear() which would free transferred packets.
+            while (staging.VideoPackets.TryDequeueRaw(out var pkt))
+            {
+                if (pkt != null)
+                    VideoPackets.Enqueue(pkt);
+            }
+
+            Status = staging.Status == Status.Ended ? Status.Ended : Status.Stopped;
+            Disposed = false;
+
+            Volatile.Write(ref bytesAtClose, LifetimeBytesRead);
+            Volatile.Write(ref staging.bytesAtClose, staging.LifetimeBytesRead);
+            staging.Status = Status.Stopped;
+            staging.Disposed = true;
+        }
+
+        return true;
+    }
+
     public void Dispose()
     {
         if (Disposed)
@@ -2106,6 +2302,28 @@ public unsafe class PacketQueue : Queue<nint>
             }
 
         return null;
+    }
+
+    internal bool TryDequeueRaw(out AVPacket* packet)
+    {
+        lock (this)
+        {
+            if (base.TryDequeue(out nint packetPtr))
+            {
+                packet = (AVPacket*)packetPtr;
+                if (Count == 0)
+                {
+                    FirstTimestamp = NoTs;
+                    LastTimestamp = NoTs;
+                    BufferedDuration = 0;
+                    CurTime = 0;
+                }
+                return true;
+            }
+
+            packet = null;
+            return false;
+        }
     }
 
     public new AVPacket* Peek() // Should use lock but we use it only during SeekInQueue (decoders paused)

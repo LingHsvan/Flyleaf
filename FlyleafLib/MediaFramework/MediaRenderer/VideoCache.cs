@@ -11,6 +11,12 @@ public class VideoCache
     public bool         IsEmpty     => Count == 0;
     public VideoFrame   Next        => Current?.Next;
 
+    internal VideoFrame PeekNext()
+    {
+        lock (this)
+            return isCurrentNext ? Current : Current?.Next;
+    }
+
     VideoConfig         vcfg;
     internal VideoFrame RendererFrame, First, Last, Current;
     long                curId;

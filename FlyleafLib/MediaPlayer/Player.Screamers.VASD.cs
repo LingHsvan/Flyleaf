@@ -14,6 +14,50 @@ unsafe partial class Player
     volatile bool stopScreamerVASDAudio;
     int screamerVASDAudioGen;
 
+    volatile bool videoHotSwitchPending;
+    volatile bool videoHotSwitchCommitted;
+    readonly ManualResetEventSlim videoHotSwitchAck = new(false);
+    readonly ManualResetEventSlim videoHotSwitchDone = new(true);
+
+    bool HandleVideoHotSwitchBarrier(ref VideoFrame currentFrame, ref bool secondFieldFlag)
+    {
+        if (!videoHotSwitchPending)
+            return false;
+
+        // Release the old frame reference without clearing the swap chain, starting RenderIdleLoop,
+        // stopping ScreamerVASDAudio, or mutating the active master clock.
+        currentFrame = null;
+        secondFieldFlag = false;
+        videoHotSwitchAck.Set();
+        videoHotSwitchDone.Wait();
+
+        if (status != Status.Playing)
+            return true;
+
+        bool wasCommitted = videoHotSwitchCommitted;
+        videoHotSwitchCommitted = false;
+
+        int retries = wasCommitted ? 100 : 10;
+        while (!vFrames.TryDequeue(out currentFrame) && retries-- > 0)
+        {
+            if (status != Status.Playing || !seeks.IsEmpty || decoderHasEnded)
+                break;
+            Thread.Sleep(2);
+        }
+
+        if (currentFrame != null && Renderer.RenderPlay(currentFrame, false))
+            return true;
+
+        if (currentFrame != null)
+        {
+            framesFailed++;
+            currentFrame = null;
+        }
+        if (status == Status.Playing)
+            requiresBuffering = true;
+        return true;
+    }
+
     /// <summary>Maximum milliseconds to wait for <c>ScreamerVASDAudio</c> to stop before aborting the wait.</summary>
     public const int StopAudioScreamerTimeoutMs = 2_000;
 
@@ -394,6 +438,9 @@ unsafe partial class Player
 
         do
         {
+            if (videoHotSwitchPending)
+                return false;
+
             loops++;
 
             // A committed position or an interrupting seek can preempt the drag frame.
@@ -560,90 +607,103 @@ unsafe partial class Player
         SeekData seekData;
         List<SubtitlesFrame> textCues = [];
 
-        while (status == Status.Playing)
+        try
         {
-            SeekData dragSeek = null;
-            // Seeks and then requiresBuffering.
-            lock (seeks)
-                seeks.TryPop(out seekData);
-
-            if (seekData != null)
+            while (status == Status.Playing)
             {
-                SeekStarted?.Invoke(this, seekData.ms);
-                Renderer.RenderIdleStart();
-                requiresBuffering = true;
-                ResetFrameStats();
+                SeekData dragSeek = null;
+                // Seeks and then requiresBuffering.
+                lock (seeks)
+                    seeks.TryPop(out seekData);
 
-                if (sFramePrev != null || Subtitles.HasTextCues)
+                if (seekData != null)
                 {
-                    sFramePrev = null;
-                    Renderer.SubsDispose();
-                    Subtitles.ClearSubsText();
-                }
+                    SeekStarted?.Invoke(this, seekData.ms);
+                    Renderer.RenderIdleStart();
+                    requiresBuffering = true;
+                    ResetFrameStats();
 
-                int seekResult = -1;
-                DemuxReadFailure readFailure = null;
-                try
-                {
-                    lock (stepSeekLock)
+                    if (sFramePrev != null || Subtitles.HasTextCues)
                     {
-                        decoder.PauseDecoders(); // Avoid packets between seek and frame retrieval.
-                        StopScreamerVASDAudio();
-                        ResetAudioGapGuard();
-                        seekResult = ExecuteSeek(seekData, token =>
+                        sFramePrev = null;
+                        Renderer.SubsDispose();
+                        Subtitles.ClearSubsText();
+                    }
+
+                    int seekResult = -1;
+                    DemuxReadFailure readFailure = null;
+                    try
+                    {
+                        lock (stepSeekLock)
                         {
-                            int seekTargetMs = seekData.accurate
-                                ? ResolveAccurateSeekDemuxTargetMs(seekData.ms, VideoDemuxer?.Name)
-                                : seekData.ms;
-                            int result = decoder.Seek(seekTargetMs,
-                                seekData.forward, token, !seekData.accurate, out readFailure);
-                            return result >= 0 && seekData.accurate
-                                ? decoder.GetVideoFrame(seekData.ms * (long)10000, token, out readFailure)
-                                : result;
-                        });
+                            decoder.PauseDecoders(); // Avoid packets between seek and frame retrieval.
+                            StopScreamerVASDAudio();
+                            ResetAudioGapGuard();
+                            seekResult = ExecuteSeek(seekData, token =>
+                            {
+                                int seekTargetMs = seekData.accurate
+                                    ? ResolveAccurateSeekDemuxTargetMs(seekData.ms, VideoDemuxer?.Name)
+                                    : seekData.ms;
+                                int result = decoder.Seek(seekTargetMs,
+                                    seekData.forward, token, !seekData.accurate, out readFailure);
+                                return result >= 0 && seekData.accurate
+                                    ? decoder.GetVideoFrame(seekData.ms * (long)10000, token, out readFailure)
+                                    : result;
+                            });
+                        }
+                    }
+                    finally { NotifySeekResult(seekResult >= 0 ? seekData.ms : -1, seekData); }
+
+                    if (!IsPlaying)
+                        break;
+                    if (seekResult >= 0 && seekData.ShowDragFrame)
+                        dragSeek = seekData;
+                    if (!seeks.IsEmpty && (dragSeek == null || IsSeekInterrupted(dragSeek)))
+                        continue;
+
+                    if (seekResult < 0 && !IsSeekCancelled(seekData))
+                    {
+                        if (readFailure != null)
+                        {
+                            seekReadFailure = readFailure;
+                            break;
+                        }
+
+                        if (CanWarn && seekResult != AVERROR_EOF)
+                            Log.Warn("[V] Seek Failed");
                     }
                 }
-                finally { NotifySeekResult(seekResult >= 0 ? seekData.ms : -1, seekData); }
 
-                if (!IsPlaying)
-                    break;
-                if (seekResult >= 0 && seekData.ShowDragFrame)
-                    dragSeek = seekData;
-                if (!seeks.IsEmpty && (dragSeek == null || IsSeekInterrupted(dragSeek)))
+                if (videoHotSwitchPending && HandleVideoHotSwitchBarrier(ref vFrame, ref secondField))
                     continue;
 
-                if (seekResult < 0 && !IsSeekCancelled(seekData))
+                // Ensures we have rendered vFrame ready for present (startTicks/sw)
+                if (requiresBuffering)
                 {
-                    if (readFailure != null)
+                    Renderer.RenderIdleStart();
+
+                    if (Stats && framesDisplayedDwmEnd > 0)
                     {
-                        seekReadFailure = readFailure;
-                        break;
+                        framesDisplayedDwmEnd   = Renderer.SwapChain.GetFrameStatistics().PresentCount - framesDisplayedDwmStart;
+                        framesDisplayedDwm     += framesDisplayedDwmEnd;
                     }
 
-                    if (CanWarn && seekResult != AVERROR_EOF)
-                        Log.Warn("[V] Seek Failed");
-                }
-            }
+                    if (VideoDemuxer.ReadFailure?.TimedOut == true)
+                        break;
 
-            // Ensures we have rendered vFrame ready for present (startTicks/sw)
-            if (requiresBuffering)
-            {
-                Renderer.RenderIdleStart();
+                    secondField = false;
 
-                if (Stats && framesDisplayedDwmEnd > 0)
-                {
-                    framesDisplayedDwmEnd   = Renderer.SwapChain.GetFrameStatistics().PresentCount - framesDisplayedDwmStart;
-                    framesDisplayedDwm     += framesDisplayedDwmEnd;
-                }
+                    OnBufferingStarted();
+                    StopScreamerVASDAudio();
+                    BufferVASD(dragSeek);
 
-                if (VideoDemuxer.ReadFailure?.TimedOut == true)
-                    break;
-
-                secondField = false;
-
-                OnBufferingStarted();
-                StopScreamerVASDAudio();
-                BufferVASD(dragSeek);
+                    if (videoHotSwitchPending)
+                    {
+                        OnBufferingCompleted();
+                        if (HandleVideoHotSwitchBarrier(ref vFrame, ref secondField))
+                            continue;
+                        continue;
+                    }
                 
                 if (!seeks.IsEmpty)
                     continue;
@@ -1044,7 +1104,13 @@ unsafe partial class Player
                 }
             }
 
-        } // while Playing
+            } // while Playing
+        }
+        finally
+        {
+            if (videoHotSwitchPending)
+                videoHotSwitchAck.Set();
+        }
 
         vFrame = null;
         Renderer.RenderIdleStart(true);  // TBR: We force re-render of last frame as we are not sure if we actually presented (keep track?)
