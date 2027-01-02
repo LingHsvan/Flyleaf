@@ -115,6 +115,8 @@ public unsafe partial class AudioDecoder : DecoderBase
     protected override void DisposeInternal()
     {
         CancelRawBackpressureWait();
+        Interlocked.Increment(ref rawFlushEpoch);
+        FreePendingRawPacket();
         recordingMaxFrames = -1;
         DisposeFrames();
         DisposeFilters();
@@ -186,6 +188,23 @@ public unsafe partial class AudioDecoder : DecoderBase
             CancelRawBackpressureWait();
     }
 
+    AVPacket* pendingRawPacket;
+    bool hasPendingRawPacket;
+    int rawFlushEpoch;
+
+    void FreePendingRawPacket()
+    {
+        Volatile.Write(ref hasPendingRawPacket, false);
+        if (pendingRawPacket == null)
+            return;
+
+        fixed (AVPacket** ptr = &pendingRawPacket)
+        {
+            av_packet_unref(*ptr);
+            av_packet_free(ptr);
+        }
+    }
+
     public void DisposeFrames() => Frames = new();
     public void Flush()
     {
@@ -201,6 +220,8 @@ public unsafe partial class AudioDecoder : DecoderBase
                 else if (Status == Status.Draining)
                     Status = Status.Stopping;
 
+                Interlocked.Increment(ref rawFlushEpoch);
+                FreePendingRawPacket();
                 resyncWithVideoRequired = !VideoDecoder.Disposed;
                 expectingPts = AV_NOPTS_VALUE;
                 DisposeFrames();
@@ -295,7 +316,7 @@ public unsafe partial class AudioDecoder : DecoderBase
             }
 
             // While Packets Queue Empty (Ended | Quit if Demuxer stopped | Wait until we get packets)
-            if (demuxer.AudioPackets.Count == 0)
+            if (!Volatile.Read(ref hasPendingRawPacket) && demuxer.AudioPackets.Count == 0)
             {
                 CriticalArea = true;
 
@@ -361,17 +382,28 @@ public unsafe partial class AudioDecoder : DecoderBase
             }
 
             packet = null;
+            bool replayedPending = false;
             Monitor.Enter(lockCodecCtx);
             try
             {
                 if (Status == Status.Stopped)
                     continue;
 
-                packet = demuxer.AudioPackets.Dequeue();
+                if (pendingRawPacket != null)
+                {
+                    packet = pendingRawPacket;
+                    pendingRawPacket = null;
+                    Volatile.Write(ref hasPendingRawPacket, false);
+                    replayedPending = true;
+                }
+                else
+                {
+                    packet = demuxer.AudioPackets.Dequeue();
+                }
                 if (packet == null)
                     continue;
 
-                if (isRecording)
+                if (isRecording && !replayedPending)
                 {
                     if (!recGotKeyframe && VideoDecoder.StartRecordTime != AV_NOPTS_VALUE && (long)(packet->pts * AudioStream.Timebase) - demuxer.StartTime > VideoDecoder.StartRecordTime)
                         recGotKeyframe = true;
@@ -384,13 +416,28 @@ public unsafe partial class AudioDecoder : DecoderBase
                 {
                     if (resyncWithVideoRequired)
                     {
+                        int flushEpochBeforeWait = Volatile.Read(ref rawFlushEpoch);
                         Monitor.Exit(lockCodecCtx);
                         while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
                             Thread.Sleep(10);
                         Monitor.Enter(lockCodecCtx);
 
-                        if (Status == Status.Stopped || Status == Status.Stopping || Status == Status.Pausing || Status == Status.Paused)
+                        // Flush occurred while waiting: drop the stale pre-flush packet in finally.
+                        if (Volatile.Read(ref rawFlushEpoch) != flushEpochBeforeWait)
                             continue;
+
+                        if (Status == Status.Stopped || Status == Status.Stopping)
+                            continue;
+
+                        // Keep the dequeued raw packet across transient pauses so resuming never drops audio.
+                        if (Status == Status.Pausing || Status == Status.Paused)
+                        {
+                            FreePendingRawPacket();
+                            pendingRawPacket = packet;
+                            Volatile.Write(ref hasPendingRawPacket, true);
+                            packet = null;
+                            continue;
+                        }
 
                         long videoStart = VideoDecoder.StartTime;
                         if (resyncWithVideoRequired && videoStart != AV_NOPTS_VALUE)
