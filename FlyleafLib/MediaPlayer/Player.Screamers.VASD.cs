@@ -1131,6 +1131,11 @@ unsafe partial class Player
                 }
 
                 bufferTicks = Audio.GetBufferedDuration();
+                if ((Audio.HasCriticalError || bufferTicks > 3_0000) && Audio.CheckRenderStallAndRecover())
+                {
+                    shouldResync = true;
+                    continue;
+                }
 
                 if (!shouldResync)
                 {

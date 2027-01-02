@@ -232,6 +232,97 @@ public sealed class AudioVoiceLifecycle
     }
 }
 
+/// <summary>
+/// Pure-logic detector for silent XAudio2 render stalls (buffers remain queued while <c>SamplesPlayed</c> stops advancing).
+/// Triggers a bounded, cooldown-gated full engine rebuild and resets its budget once live playback resumes.
+/// </summary>
+public struct AudioRenderStallDetector
+{
+    /// <summary>Duration in milliseconds that queued buffers must stay frozen before triggering recovery.</summary>
+    public const long StallThresholdMs = 350;
+
+    /// <summary>Minimum interval in milliseconds between consecutive automatic recovery rebuilds.</summary>
+    public const long RecoveryCooldownMs = 1_000;
+
+    /// <summary>Maximum consecutive automatic recovery rebuilds before stopping until samples advance again.</summary>
+    public const int MaxRecoveries = 3;
+
+    bool trackingStall;
+    long stallSinceMs;
+    ulong lastSamplesPlayed;
+    bool hasLastSamples;
+    bool hasRecovery;
+    long lastRecoveryMs;
+    int recoveryCount;
+
+    /// <summary>Gets the number of consecutive stall recoveries issued since samples last advanced.</summary>
+    public readonly int RecoveryCount => recoveryCount;
+
+    /// <summary>
+    /// Evaluates the latest voice state snapshot and returns true when a full XAudio2 engine rebuild should run.
+    /// </summary>
+    public bool Evaluate(long nowMs, uint buffersQueued, ulong samplesPlayed)
+    {
+        if (buffersQueued == 0)
+        {
+            trackingStall = false;
+            lastSamplesPlayed = samplesPlayed;
+            hasLastSamples = true;
+            return false;
+        }
+
+        if (!hasLastSamples || samplesPlayed > lastSamplesPlayed)
+        {
+            if (hasLastSamples && samplesPlayed > lastSamplesPlayed)
+                recoveryCount = 0;
+            lastSamplesPlayed = samplesPlayed;
+            hasLastSamples = true;
+            trackingStall = false;
+            return false;
+        }
+
+        if (!trackingStall)
+        {
+            trackingStall = true;
+            stallSinceMs = nowMs;
+            return false;
+        }
+
+        if (nowMs - stallSinceMs < StallThresholdMs)
+            return false;
+
+        if (recoveryCount >= MaxRecoveries)
+            return false;
+
+        if (hasRecovery && nowMs - lastRecoveryMs < RecoveryCooldownMs)
+            return false;
+
+        recoveryCount++;
+        hasRecovery = true;
+        lastRecoveryMs = nowMs;
+        trackingStall = false;
+        return true;
+    }
+
+    /// <summary>Clears stall tracking state and last sample baseline while keeping recovery budget and cooldown.</summary>
+    public void ResetTrackingOnly()
+    {
+        trackingStall = false;
+        stallSinceMs = 0;
+        lastSamplesPlayed = 0;
+        hasLastSamples = false;
+    }
+
+    /// <summary>Clears all stall tracking state, recovery budget, and cooldown.</summary>
+    public void Reset()
+    {
+        ResetTrackingOnly();
+        hasRecovery = false;
+        lastRecoveryMs = 0;
+        recoveryCount = 0;
+    }
+}
+
 public class Audio : NotifyPropertyChanged
 {
     /// <summary>The PCM format submitted to XAudio2.</summary>
@@ -287,7 +378,33 @@ public class Audio : NotifyPropertyChanged
         get
         {
             lock (locker)
-                return xaudio2 != null && masteringVoice != null && sourceVoice != null && waveFormat.SampleRate > 0;
+                return !engineCriticalError && xaudio2 != null && masteringVoice != null && sourceVoice != null && waveFormat.SampleRate > 0;
+        }
+    }
+
+    /// <summary>Gets whether the active XAudio2 engine reported a critical error requiring full rebuild.</summary>
+    public bool HasCriticalError => engineCriticalError;
+
+    /// <summary>Gets the formatted error from the last XAudio2 critical error callback, or null if none.</summary>
+    public string LastCriticalError => Volatile.Read(ref lastCriticalError);
+
+    /// <summary>Gets the number of buffers currently queued on the active XAudio2 source voice.</summary>
+    public uint BuffersQueued
+    {
+        get
+        {
+            lock (locker)
+                return sourceVoice != null ? sourceVoice.State.BuffersQueued : 0u;
+        }
+    }
+
+    /// <summary>Gets the total samples played reported by the active XAudio2 source voice.</summary>
+    public ulong SamplesPlayed
+    {
+        get
+        {
+            lock (locker)
+                return sourceVoice != null ? sourceVoice.State.SamplesPlayed : 0UL;
         }
     }
 
@@ -318,6 +435,75 @@ public class Audio : NotifyPropertyChanged
         {
             voiceLifecycle.ClearFailureLatch();
             lastInitializationError = null;
+        }
+    }
+
+    /// <summary>Disposes the active XAudio2 engine and clears failure latches so the next initialization performs a full rebuild.</summary>
+    public void InvalidateEngineForFullRebuild()
+    {
+        lock (locker)
+            DisposeCore(clearFailureLatch: true);
+    }
+
+    /// <summary>Disposes the active XAudio2 engine and immediately rebuilds it from the active decoder when format metadata is valid.</summary>
+    public void ForceFullRebuildFromDecoder()
+    {
+        lock (locker)
+        {
+            DisposeCore(clearFailureLatch: true);
+            if (!IsOpenedRealtime || !Enabled)
+                return;
+
+            var audioDec = decoder?.AudioDecoder;
+            if (decoder?.AudioStream == null || audioDec == null || audioDec.Disposed)
+                return;
+
+            if (audioDec.SampleRate <= 0 || audioDec.ChannelLayout.nb_channels <= 0 || audioDec.SampleFormat == AVSampleFormat.None)
+                return;
+
+            InitializeCore(fromFormatChanged: true, fromDecoderRecovery: false, forceFullRebuild: true);
+        }
+    }
+
+    internal bool CheckRenderStallAndRecover()
+    {
+        lock (locker)
+        {
+            if (!IsOpenedRealtime || !Enabled)
+                return false;
+
+            bool hadCritical = engineCriticalError;
+            bool stalled = false;
+            uint queued = 0;
+            ulong played = 0;
+            if (!hadCritical && sourceVoice != null)
+            {
+                var st = sourceVoice.State;
+                queued = st.BuffersQueued;
+                played = st.SamplesPlayed;
+                stalled = renderStallDetector.Evaluate(Environment.TickCount64, queued, played);
+            }
+
+            if (!hadCritical && !stalled)
+                return false;
+
+            string reason = hadCritical
+                ? (Volatile.Read(ref lastCriticalError) ?? "XAudio2CriticalError")
+                : $"render stall (queued={queued}, played={played}, attempt={renderStallDetector.RecoveryCount}/{AudioRenderStallDetector.MaxRecoveries})";
+            player.Log.Warn($"[A] Rebuilding XAudio2 engine due to {reason}");
+
+            DisposeCore(clearFailureLatch: false);
+            voiceLifecycle.ClearFailureLatch();
+            lastInitializationError = null;
+
+            var audioDec = decoder?.AudioDecoder;
+            if (decoder?.AudioStream != null && audioDec != null && !audioDec.Disposed
+                && audioDec.SampleRate > 0 && audioDec.ChannelLayout.nb_channels > 0 && audioDec.SampleFormat != AVSampleFormat.None)
+            {
+                InitializeCore(fromFormatChanged: true, fromDecoderRecovery: false, forceFullRebuild: true);
+            }
+
+            return IsDeviceReady;
         }
     }
 
@@ -488,6 +674,10 @@ public class Audio : NotifyPropertyChanged
 
     readonly AudioVoiceLifecycle
                             voiceLifecycle = new();
+    AudioRenderStallDetector
+                            renderStallDetector;
+    volatile bool           engineCriticalError;
+    string                  lastCriticalError;
     string                  lastInitializationError;
     IXAudio2                xaudio2;
     internal IXAudio2MasteringVoice
@@ -588,6 +778,14 @@ public class Audio : NotifyPropertyChanged
             if (audioDec.SampleRate <= 0 || audioDec.ChannelLayout.nb_channels <= 0 || audioDec.SampleFormat == AVSampleFormat.None)
                 return;
 
+            if (engineCriticalError)
+            {
+                voiceLifecycle.ClearFailureLatch();
+                lastInitializationError = null;
+                InitializeCore(fromFormatChanged: true, fromDecoderRecovery: false, forceFullRebuild: true);
+                return;
+            }
+
             var decoderFormat = BuildDecoderFormatSpec(audioDec);
             string requestedDeviceId = GetRequestedDeviceId();
             if (!decoderFormat.IsValid || voiceLifecycle.IsInitializationFailedFor(requestedDeviceId, decoderFormat))
@@ -600,7 +798,13 @@ public class Audio : NotifyPropertyChanged
     internal void Initialize(bool fromFormatChanged = false)
         => InitializeCore(fromFormatChanged, fromDecoderRecovery: false);
 
-    void InitializeCore(bool fromFormatChanged, bool fromDecoderRecovery)
+    void OnXAudio2CriticalError(object sender, Vortice.XAudio2.ErrorEventArgs e)
+    {
+        Volatile.Write(ref lastCriticalError, $"XAudio2CriticalError(hr=0x{(int)e.ErrorCode:X8})");
+        engineCriticalError = true;
+    }
+
+    void InitializeCore(bool fromFormatChanged, bool fromDecoderRecovery, bool forceFullRebuild = false)
     {
         lock (locker)
         {
@@ -716,6 +920,10 @@ public class Audio : NotifyPropertyChanged
                     Engine.Audio.Failed = true;
                     throw new InvalidOperationException("XAudio2Create returned null");
                 }
+                engineCriticalError = false;
+                Volatile.Write(ref lastCriticalError, null);
+                xaudio2.CriticalError += OnXAudio2CriticalError;
+                renderStallDetector.ResetTrackingOnly();
 
                 if (_Device == Engine.Audio.DefaultDevice)
                 {
@@ -771,7 +979,8 @@ public class Audio : NotifyPropertyChanged
 
             try
             {
-                if (fromDecoderRecovery)
+                bool effectiveForceRebuild = forceFullRebuild || engineCriticalError;
+                if (fromDecoderRecovery && !effectiveForceRebuild)
                 {
                     voiceLifecycle.EnsureInitializedFromDecoder(
                         isOpened: IsOpenedRealtime,
@@ -791,7 +1000,7 @@ public class Audio : NotifyPropertyChanged
                         decoderActive: decoderActive,
                         targetFormat: targetFormat,
                         requestedDeviceId: requestedDeviceId,
-                        forceFullRebuild: false,
+                        forceFullRebuild: effectiveForceRebuild,
                         onReuseAll: OnReuseAll,
                         onRecreateSourceVoice: OnRecreateSourceVoice,
                         onFullRebuild: OnFullRebuild);
@@ -813,19 +1022,26 @@ public class Audio : NotifyPropertyChanged
     {
         lock (locker)
         {
+            engineCriticalError = false;
             if (clearFailureLatch)
             {
                 voiceLifecycle.Reset();
                 lastInitializationError = null;
+                Volatile.Write(ref lastCriticalError, null);
+                renderStallDetector.Reset();
             }
             else
+            {
                 voiceLifecycle.ResetActiveState();
+                renderStallDetector.ResetTrackingOnly();
+            }
             if (xaudio2 == null)
                 return;
 
-            xaudio2.        Dispose();
-            sourceVoice?.   Dispose();
-            masteringVoice?.Dispose();
+            try { xaudio2.CriticalError -= OnXAudio2CriticalError; } catch { }
+            try { sourceVoice?.Dispose(); } catch { }
+            try { masteringVoice?.Dispose(); } catch { }
+            try { xaudio2.Dispose(); } catch { }
             xaudio2         = null;
             sourceVoice     = null;
             masteringVoice  = null;
