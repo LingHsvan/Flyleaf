@@ -850,6 +850,9 @@ public class Audio : NotifyPropertyChanged
         {
             try
             {
+                if (aFrame == null)
+                    return;
+
                 if (sourceVoice == null)
                 {
                     EnsureInitializedFromDecoder();
@@ -858,18 +861,19 @@ public class Audio : NotifyPropertyChanged
                 }
 
                 var audioDec = decoder?.AudioDecoder;
-                if (audioDec == null || audioDec.SampleBytes <= 0)
+                int sampleBytes = audioDec != null ? audioDec.SampleBytes : 0;
+                if (sampleBytes <= 0)
                     return;
 
                 if (CanTrace)
-                    player.Log.Trace($"[A] Presenting {TicksToTime(player.aFrame.Timestamp)}");
+                    player.Log.Trace($"[A] Presenting {TicksToTime(aFrame.Timestamp)}");
 
                 framesDisplayed++;
 
                 ulong played = sourceVoice.State.SamplesPlayed;
                 if (submittedSamples < played)
                     submittedSamples = played;
-                submittedSamples += (ulong) (aFrame.dataLen / audioDec.SampleBytes);
+                submittedSamples += (ulong) (aFrame.dataLen / sampleBytes);
                 SamplesAdded?.Invoke(this, aFrame);
 
                 audioBuffer.AudioDataPointer= aFrame.dataPtr;

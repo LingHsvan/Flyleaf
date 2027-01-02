@@ -1081,13 +1081,21 @@ unsafe partial class Player
     long GetBufferedDuration() // No speed aware
         => (vFrames.Count + vPackets.Count) * VideoDecoder.VideoStream.FrameDuration;
 
+    /// <summary>
+    /// Returns true when switching master clock modes requires stopping any running <c>ScreamerVASDAudio</c>
+    /// thread before mutating <c>startTicks</c>, <c>aFrame</c>, or the playback stopwatch.
+    /// </summary>
+    public static bool ShouldStopAudioScreamerForClockTransition(bool latestIsExternal, bool wasExternalAudio)
+        => latestIsExternal != wasExternalAudio;
+
     void ScreamerVASDAudio()
     {
         long bufferTicks, delayTicks, elapsedTicks, waitTicks;
         long desyncMs       = 0;    // use Ms to avoid rescale inaccuracy
         long expectingPts   = NoTs; // Will be set on resync
         bool shouldResync   = true;
-        
+        AudioFrame curFrame = Interlocked.Exchange(ref aFrame, null);
+
         const long MIN_PLAY_BUFFER  = 40_0000;      // Start fill (TBR: allow some space from MAX to avoid filling all time?*)
         const long MAX_PLAY_BUFFER  = 80_0000;      // Stop  fill (try to keep it low so we can easier switch speed?*)
         const long MIN_DEC_BUFFER   = 19_0000;      // Resync when enough decoded buffer (related to MaxAudioFrame, keep it low for now)
@@ -1095,173 +1103,194 @@ unsafe partial class Player
         const long LARGE_GAP_LATE   = 90_000_0000;  // Resync Late Gap - Avoid reset as it will cause infinite loops
         const long LARGE_GAP_EARLY  = -5_000_0000;  // Resync Early Gap
 
-        while (!stopScreamerVASDAudio)
+        try
         {
-            if (ExternalAudioActive || !Audio.IsOpenedRealtime || !Audio.Enabled)
-                break;
-
-            if (aFrame == null)
-                AudioDecoder.Frames.TryDequeue(out aFrame);
-
-            if (aFrame == null)
+            while (!stopScreamerVASDAudio)
             {
-                if (decoderHasEnded)
+                if (ExternalAudioActive || !Audio.IsOpenedRealtime || !Audio.Enabled)
                     break;
 
-                Thread.Sleep(10);
-                continue;
-            }
+                if (curFrame == null)
+                    AudioDecoder.Frames.TryDequeue(out curFrame);
 
-            if (AudioDecoder.SampleBytes <= 0)
-            {
-                Thread.Sleep(10);
-                continue;
-            }
+                if (curFrame == null)
+                {
+                    if (decoderHasEnded)
+                        break;
 
-            bufferTicks = Audio.GetBufferedDuration();
-            
-            if (!shouldResync)
-            {
-                if (bufferTicks > MIN_PLAY_BUFFER)      // Play Buffer has enough samples
                     Thread.Sleep(10);
-                else if (bufferTicks < 3_0000 && Config.Playback.MaxLatency == 0) // Low Play Buffer (risk of using latency on next buffer submit)
-                    shouldResync = true;
-                else if (bufferTicks <= MIN_PLAY_BUFFER)// Re-filling an already filled buffer | We consider continues (no waitTicks check) however desyncMs will catch it
-                {
-                    desyncMs += (aFrame.Timestamp - expectingPts) / 10000;
-                    FillBuffer();
-                }
-            }
-            else
-            {
-                if (bufferTicks > 3_0000)
-                {
-                    Thread.Sleep(Math.Min((int)(bufferTicks / 10000), 10));
                     continue;
                 }
 
-                delayTicks  = Audio.GetDeviceDelay();
-                elapsedTicks= (long)(sw.ElapsedTicks * SWFREQ_TO_TICKS);
-                double effSpeed = speed > 0 ? speed : 1.0;
-                waitTicks   = (long)((aFrame.Timestamp - startTicks) / effSpeed) - (elapsedTicks + delayTicks); // TODO: crash on AllocateCircularBuffer
-
-                // Guard large A/V gaps with bounded resync retries so broken audio timestamps never loop requiresBuffering forever.
-                if (waitTicks > LARGE_GAP_LATE || waitTicks < LARGE_GAP_EARLY)
+                int sampleBytes = AudioDecoder.SampleBytes;
+                double sampleRateTb = AudioDecoder.SampleRateTimebase;
+                if (sampleBytes <= 0 || sampleRateTb <= 0)
                 {
-                    if (ExternalAudioActive || stopScreamerVASDAudio)
-                        break;
+                    Thread.Sleep(10);
+                    continue;
+                }
 
-                    AudioDecoder.Frames.Clear();
-                    aFrame = null;
-                    long nowMonoTicks = Environment.TickCount64 * TimeSpan.TicksPerMillisecond;
-                    var gapAction = EvaluateAudioGap(nowMonoTicks, out int gapAttempts);
-                    if (gapAction == AudioGapAction.RebufferWithResync)
+                bufferTicks = Audio.GetBufferedDuration();
+
+                if (!shouldResync)
+                {
+                    if (bufferTicks > MIN_PLAY_BUFFER)      // Play Buffer has enough samples
+                        Thread.Sleep(10);
+                    else if (bufferTicks < 3_0000 && Config.Playback.MaxLatency == 0) // Low Play Buffer (risk of using latency on next buffer submit)
+                        shouldResync = true;
+                    else if (bufferTicks <= MIN_PLAY_BUFFER)// Re-filling an already filled buffer | We consider continues (no waitTicks check) however desyncMs will catch it
                     {
-                        Log.Warn($"[A] {(waitTicks > LARGE_GAP_LATE ? "Too Late" : "Too Early")} Frame ({TicksToTimeMini(waitTicks)}), requesting resync ({gapAttempts}/{AudioGapRebufferGuard.MaxResyncAttempts})");
-                        if (!AudioDecoder.OnVideoDemuxer)
-                            decoder.RequiresResync = true;
-                        requiresBuffering = true;
-                        break;
+                        desyncMs += (curFrame.Timestamp - expectingPts) / 10000;
+                        FillBuffer();
                     }
-
-                    if (CanDebug) Log.Debug($"[A] Suppressing out-of-range frame ({TicksToTimeMini(waitTicks)})");
-                    if (waitTicks < LARGE_GAP_EARLY && !AudioDemuxer.IsLive && !AudioDemuxer.IsHLSLive)
+                }
+                else
+                {
+                    if (bufferTicks > 3_0000)
                     {
-                        long liveAudioTargetTicks = startTicks + (long)((elapsedTicks + delayTicks) * effSpeed);
-                        if (liveAudioTargetTicks > 0)
-                            AudioDecoder.SetSeekResyncTarget(liveAudioTargetTicks);
-                        Thread.Sleep(5);
+                        Thread.Sleep(Math.Min((int)(bufferTicks / 10000), 10));
                         continue;
                     }
-                    Thread.Sleep(50);
-                    continue;
-                }
-                else if (waitTicks > 10_0000) // Not yet
-                {
-                    Thread.Sleep(Math.Min(10, Math.Max(1, (int)(waitTicks / 10_000))));
-                    continue;
-                }
-                else if (waitTicks < -10_0000) // Drop frames to get closer
-                {
-                    var dropsBefore = Audio.framesDropped;
-                    Audio.framesDropped++;
-                    while (AudioDecoder.Frames.TryDequeue(out aFrame) && aFrame != null)
+
+                    delayTicks  = Audio.GetDeviceDelay();
+                    elapsedTicks= (long)(sw.ElapsedTicks * SWFREQ_TO_TICKS);
+                    double effSpeed = speed > 0 ? speed : 1.0;
+                    waitTicks   = (long)((curFrame.Timestamp - startTicks) / effSpeed) - (elapsedTicks + delayTicks); // TODO: crash on AllocateCircularBuffer
+
+                    // Guard large A/V gaps with bounded resync retries so broken audio timestamps never loop requiresBuffering forever.
+                    if (waitTicks > LARGE_GAP_LATE || waitTicks < LARGE_GAP_EARLY)
                     {
+                        if (ExternalAudioActive || stopScreamerVASDAudio)
+                            break;
+
+                        AudioDecoder.Frames.Clear();
+                        curFrame = null;
+                        long nowMonoTicks = Environment.TickCount64 * TimeSpan.TicksPerMillisecond;
+                        var gapAction = EvaluateAudioGap(nowMonoTicks, out int gapAttempts);
+                        if (gapAction == AudioGapAction.RebufferWithResync)
+                        {
+                            Log.Warn($"[A] {(waitTicks > LARGE_GAP_LATE ? "Too Late" : "Too Early")} Frame ({TicksToTimeMini(waitTicks)}), requesting resync ({gapAttempts}/{AudioGapRebufferGuard.MaxResyncAttempts})");
+                            if (!AudioDecoder.OnVideoDemuxer)
+                                decoder.RequiresResync = true;
+                            requiresBuffering = true;
+                            break;
+                        }
+
+                        if (CanDebug) Log.Debug($"[A] Suppressing out-of-range frame ({TicksToTimeMini(waitTicks)})");
+                        if (waitTicks < LARGE_GAP_EARLY && !AudioDemuxer.IsLive && !AudioDemuxer.IsHLSLive)
+                        {
+                            long liveAudioTargetTicks = startTicks + (long)((elapsedTicks + delayTicks) * effSpeed);
+                            if (liveAudioTargetTicks > 0)
+                                AudioDecoder.SetSeekResyncTarget(liveAudioTargetTicks);
+                            Thread.Sleep(5);
+                            continue;
+                        }
+                        Thread.Sleep(50);
+                        continue;
+                    }
+                    else if (waitTicks > 10_0000) // Not yet
+                    {
+                        Thread.Sleep(Math.Min(10, Math.Max(1, (int)(waitTicks / 10_000))));
+                        continue;
+                    }
+                    else if (waitTicks < -10_0000) // Drop frames to get closer
+                    {
+                        var dropsBefore = Audio.framesDropped;
                         Audio.framesDropped++;
-                        waitTicks = (long)((aFrame.Timestamp - startTicks) / effSpeed) - (elapsedTicks + delayTicks);
-                        if (waitTicks >= -10_0000)
+                        while (AudioDecoder.Frames.TryDequeue(out curFrame) && curFrame != null)
+                        {
+                            Audio.framesDropped++;
+                            waitTicks = (long)((curFrame.Timestamp - startTicks) / effSpeed) - (elapsedTicks + delayTicks);
+                            if (waitTicks >= -10_0000)
+                                break;
+                        }
+
+                        if (CanDebug) Log.Debug($"[A] Frames Dropped (Drops: {Audio.framesDropped - dropsBefore}, Total: {Audio.framesDropped})");
+
+                        if (curFrame == null || Math.Abs(waitTicks) > 10_0000)
+                            continue;
+                    }
+
+                    // Calc decoded duration (must be enough to avoid crackling) | TBR: lock with speed?
+                    var frames = AudioDecoder.Frames.ToArray();
+                    long decodedDuration = 0;
+                    for (int i = 0; i < frames.Length; i++)
+                    {
+                        if (frames[i] == null)
+                            continue;
+                        decodedDuration += (long)((frames[i].dataLen / sampleBytes) * sampleRateTb);
+                        if (decodedDuration > MIN_DEC_BUFFER)
                             break;
                     }
 
-                    if (CanDebug) Log.Debug($"[A] Frames Dropped (Drops: {Audio.framesDropped - dropsBefore}, Total: {Audio.framesDropped})");
-
-                    if (aFrame == null || Math.Abs(waitTicks) > 10_0000)
+                    if (decodedDuration < MIN_DEC_BUFFER)
+                    {
+                        if (CanDebug) Log.Debug($"[A] Resync requires more buffer ({TicksToTimeMini(decodedDuration)})");
+                        Thread.Sleep(2);
                         continue;
+                    }
+
+                    shouldResync = false;
+                    ResetAudioGapGuard();
+
+                    // Small Adjustement (for early frames)
+                    if (waitTicks > 1_0000)
+                        Thread.Sleep((int)(waitTicks / 10000));
+
+                    // TBR: We miss samples we add so GetBufferedDuration is not accurate (mainly with filters/speed etc... might happen?)
+                    // Ensure XAudio has empty buffer (we restart with device latency/delay)
+                    //if (bufferTicks > 0)
+                    //    while (Audio.GetBufferedDuration() > 0)
+                    //        Thread.Sleep(1);
+                    Audio.ClearBuffer();
+
+                    if (CanInfo) Log.Info($"[A] Resynced at {TicksToTimeMini(curFrame.Timestamp)} [Diff: {TicksToTimeMini((long)((curFrame.Timestamp - startTicks) / speed) - delayTicks)} | {TicksToTimeMini((long)(sw.ElapsedTicks * SWFREQ_TO_TICKS))}]");
+
+                    // Fill Enough Samples
+                    desyncMs = 0;
+                    FillBuffer();
                 }
 
-                // Calc decoded duration (must be enough to avoid crackling) | TBR: lock with speed?
-                var frames = AudioDecoder.Frames.ToArray();
-                long decodedDuration = 0;
-                for (int i = 0; i < frames.Length; i++)
+                void FillBuffer()
                 {
-                    decodedDuration += (long)((frames[i].dataLen / AudioDecoder.SampleBytes) * AudioDecoder.SampleRateTimebase);
-                    if (decodedDuration > MIN_DEC_BUFFER)
-                        break;
-                }
+                    if (curFrame == null)
+                        return;
 
-                if (decodedDuration < MIN_DEC_BUFFER)
-                {
-                    if (CanDebug) Log.Debug($"[A] Resync requires more buffer ({TicksToTimeMini(decodedDuration)})");
-                    Thread.Sleep(2);
-                    continue;
-                }
+                    int fillSampleBytes = AudioDecoder.SampleBytes;
+                    double fillSampleRateTb = AudioDecoder.SampleRateTimebase;
+                    if (fillSampleBytes <= 0 || fillSampleRateTb <= 0)
+                        return;
 
-                shouldResync = false;
-                ResetAudioGapGuard();
+                    Audio.AddSamples(curFrame);
+                    expectingPts = curFrame.Timestamp + (long)(speed * curFrame.dataLen / fillSampleBytes * fillSampleRateTb);
+                    while (AudioDecoder.Frames.TryDequeue(out curFrame) && curFrame != null && Audio.GetBufferedDuration() < MAX_PLAY_BUFFER)
+                    {
+                        desyncMs += (curFrame.Timestamp - expectingPts) / 10000;
+                        Audio.AddSamples(curFrame);
+                        expectingPts = curFrame.Timestamp + (long)(speed * curFrame.dataLen / fillSampleBytes * fillSampleRateTb);
 
-                // Small Adjustement (for early frames)
-                if (waitTicks > 1_0000)
-                    Thread.Sleep((int)(waitTicks / 10000));
-
-                // TBR: We miss samples we add so GetBufferedDuration is not accurate (mainly with filters/speed etc... might happen?)
-                // Ensure XAudio has empty buffer (we restart with device latency/delay)
-                //if (bufferTicks > 0)
-                //    while (Audio.GetBufferedDuration() > 0)
-                //        Thread.Sleep(1);
-                Audio.ClearBuffer();
-
-                if (CanInfo) Log.Info($"[A] Resynced at {TicksToTimeMini(aFrame.Timestamp)} [Diff: {TicksToTimeMini((long)((aFrame.Timestamp - startTicks) / speed) - delayTicks)} | {TicksToTimeMini((long)(sw.ElapsedTicks * SWFREQ_TO_TICKS))}]");
-                
-                // Fill Enough Samples
-                desyncMs = 0;
-                FillBuffer();
-            }
-
-            void FillBuffer()
-            {
-                Audio.AddSamples(aFrame);
-                expectingPts = aFrame.Timestamp + (long)(speed * aFrame.dataLen / AudioDecoder.SampleBytes * AudioDecoder.SampleRateTimebase);
-                while (AudioDecoder.Frames.TryDequeue(out aFrame) && aFrame != null && Audio.GetBufferedDuration() < MAX_PLAY_BUFFER)
-                {
-                    desyncMs += (aFrame.Timestamp - expectingPts) / 10000;
-                    Audio.AddSamples(aFrame);
-                    expectingPts = aFrame.Timestamp + (long)(speed * aFrame.dataLen / AudioDecoder.SampleBytes * AudioDecoder.SampleRateTimebase);
+                        if (desyncMs > MAX_DESYNC_MS)
+                            break;
+                    }
 
                     if (desyncMs > MAX_DESYNC_MS)
-                        break;
-                }
-
-                if (desyncMs > MAX_DESYNC_MS)
-                {
-                    Log.Warn($"[A] Desynced ({TicksToTimeMini(desyncMs * 10000)})");
-                    shouldResync = true;
+                    {
+                        Log.Warn($"[A] Desynced ({TicksToTimeMini(desyncMs * 10000)})");
+                        shouldResync = true;
+                    }
                 }
             }
         }
-        
-        aFrame = null;
-        isScreamerVASDAudio = false;
-        Audio.ClearBuffer();
+        catch (Exception ex)
+        {
+            Log.Error($"[A] ScreamerVASDAudio error: {ex}");
+        }
+        finally
+        {
+            aFrame = null;
+            isScreamerVASDAudio = false;
+            Audio.ClearBuffer();
+        }
 
         if (CanInfo) Log.Info($"[A] Finished at {TicksToTimeMini(curTime)}");
     }
@@ -1370,9 +1399,11 @@ unsafe partial class Player
         ref bool wasExternalAudio,
         ref ExternalClockResyncGuard resyncGuard)
     {
+        if (ShouldStopAudioScreamerForClockTransition(isExternalNow, wasExternalAudio))
+            StopScreamerVASDAudio();
+
         if (isExternalNow)
         {
-            StopScreamerVASDAudio();
             wasExternalAudio = true;
             long extPos = extClock.GetPositionTicks();
             startTicks = extPos >= 0 ? extPos : frameTimestampTicks;
