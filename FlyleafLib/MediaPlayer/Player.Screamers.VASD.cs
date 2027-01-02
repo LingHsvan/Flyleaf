@@ -699,9 +699,12 @@ unsafe partial class Player
 
                     if (videoHotSwitchPending)
                     {
-                        OnBufferingCompleted();
-                        if (HandleVideoHotSwitchBarrier(ref vFrame, ref secondField))
-                            continue;
+                        vFrame = null;
+                        secondField = false;
+                        videoHotSwitchAck.Set();
+                        videoHotSwitchDone.Wait();
+                        videoHotSwitchCommitted = false;
+                        requiresBuffering = true;
                         continue;
                     }
                 

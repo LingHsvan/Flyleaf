@@ -694,6 +694,18 @@ unsafe partial class Player
 
     int videoHotSwitchActive;
 
+    internal static long ResolveHotSwitchLiveClockTicks(IExternalAudioClock externalClock, long fallbackCurTimeTicks)
+    {
+        if (externalClock is { IsActive: true })
+        {
+            long extPosTicks = externalClock.GetPositionTicks();
+            if (extPosTicks >= 0)
+                return extPosTicks;
+        }
+
+        return Math.Max(0, fallbackCurTimeTicks);
+    }
+
     /// <summary>
     /// Prebuffers <paramref name="extVideo"/> on a staging demuxer without interrupting playback, then
     /// atomically swaps <see cref="VideoDemuxer"/> and <see cref="VideoDecoder"/> while keeping audio
@@ -944,13 +956,12 @@ unsafe partial class Player
 
                         if (!adopted)
                         {
-                            if (oldVideoStream != null && !VideoDemuxer.Disposed)
-                                VideoDecoder.Open(oldVideoStream);
-                            return VideoHotSwitchResult.Failed;
+                            bool restored = oldVideoStream != null && !VideoDemuxer.Disposed && VideoDecoder.Open(oldVideoStream);
+                            return restored ? VideoHotSwitchResult.Failed : VideoHotSwitchResult.Ineligible;
                         }
 
                         if (!VideoDecoder.Open(VideoDemuxer.VideoStream))
-                            return VideoHotSwitchResult.Failed;
+                            return VideoHotSwitchResult.Ineligible;
 
                         VideoDecoder.Speed = speed;
                         VideoDemuxer.Start();
@@ -965,7 +976,7 @@ unsafe partial class Player
                             var nextFrame = vFrames.PeekNext();
                             if (nextFrame != null)
                             {
-                                long liveNow = Math.Max(0, Volatile.Read(ref curTime));
+                                long liveNow = ResolveHotSwitchLiveClockTicks(ExternalAudioClock, Volatile.Read(ref curTime));
                                 long minKeep = liveNow - 60L * 10_000;
                                 if (nextFrame.Timestamp < minKeep && Environment.TickCount64 < catchupDeadlineMs - 40)
                                 {
@@ -1018,6 +1029,7 @@ unsafe partial class Player
 
                         VideoDecoder.Pause();
                         VideoDemuxer.Pause();
+                        var oldVideoStream = VideoDemuxer.VideoStream;
                         VideoDecoder.Dispose(); // Never call ClearScreen during hot swap.
 
                         bool adopted;
@@ -1026,10 +1038,13 @@ unsafe partial class Player
                             adopted = VideoDemuxer.AdoptFrom(stagingDemuxer);
 
                         if (!adopted)
-                            return VideoHotSwitchResult.Failed;
+                        {
+                            bool restored = oldVideoStream != null && !VideoDemuxer.Disposed && VideoDecoder.Open(oldVideoStream);
+                            return restored ? VideoHotSwitchResult.Failed : VideoHotSwitchResult.Ineligible;
+                        }
 
                         if (!VideoDecoder.Open(VideoDemuxer.VideoStream))
-                            return VideoHotSwitchResult.Failed;
+                            return VideoHotSwitchResult.Ineligible;
 
                         VideoDecoder.Speed = speed;
 
