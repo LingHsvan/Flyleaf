@@ -291,6 +291,36 @@ public class Audio : NotifyPropertyChanged
         }
     }
 
+    /// <summary>Gets whether the last XAudio2 initialization attempt failed and is currently latched.</summary>
+    public bool HasFailedInitialization
+    {
+        get
+        {
+            lock (locker)
+                return voiceLifecycle.HasFailedInitialization;
+        }
+    }
+
+    /// <summary>Gets the formatted error from the last failed XAudio2 initialization attempt, or null if none.</summary>
+    public string LastInitializationError
+    {
+        get
+        {
+            lock (locker)
+                return lastInitializationError;
+        }
+    }
+
+    /// <summary>Clears any latched XAudio2 initialization failure so subsequent recovery attempts may retry the same device and format.</summary>
+    public void ClearInitializationFailureLatch()
+    {
+        lock (locker)
+        {
+            voiceLifecycle.ClearFailureLatch();
+            lastInitializationError = null;
+        }
+    }
+
     /// <summary>Gets whether an audio stream is opened immediately without waiting for UI-dispatched property updates.</summary>
     public bool IsOpenedRealtime
         => Volatile.Read(ref isOpened) || (decoder?.AudioStream != null && decoder.AudioDecoder != null && !decoder.AudioDecoder.Disposed);
@@ -383,13 +413,18 @@ public class Audio : NotifyPropertyChanged
                 Mute = true;
             else if (Mute)
             {
-                _Volume = value;
+                lock (locker)
+                    _Volume = value;
                 Mute = false;
             }
             else
             {
-                if (sourceVoice != null)
-                    sourceVoice.Volume = Math.Max(0, value / 100.0f);
+                lock (locker)
+                {
+                    _Volume = value;
+                    if (sourceVoice != null && !mute)
+                        sourceVoice.Volume = Math.Max(0, value / 100.0f);
+                }
             }
 
             Set(ref _Volume, value, false);
@@ -432,8 +467,7 @@ public class Audio : NotifyPropertyChanged
 
             Task.Run(() =>
             {
-                lock (locker)
-                    voiceLifecycle.ClearFailureLatch();
+                ClearInitializationFailureLatch();
                 Initialize(false);
             }); // TBR: might cause deadlock in UI #693
         }
@@ -454,6 +488,7 @@ public class Audio : NotifyPropertyChanged
 
     readonly AudioVoiceLifecycle
                             voiceLifecycle = new();
+    string                  lastInitializationError;
     IXAudio2                xaudio2;
     internal IXAudio2MasteringVoice
                             masteringVoice;
@@ -624,7 +659,10 @@ public class Audio : NotifyPropertyChanged
             {
                 ClearBuffer();
                 if (sourceVoice != null)
+                {
+                    sourceVoice.Start();
                     sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
+                }
                 if (SourceVoiceFormat == null
                     || SourceVoiceFormat.SampleRate != targetFormat.SampleRate
                     || SourceVoiceFormat.ChannelLayout != channelLayoutStr
@@ -679,13 +717,34 @@ public class Audio : NotifyPropertyChanged
                     throw new InvalidOperationException("XAudio2Create returned null");
                 }
 
-                try
+                if (_Device == Engine.Audio.DefaultDevice)
                 {
-                    masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : _Device.Id);
+                    try
+                    {
+                        masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, null);
+                    }
+                    catch (Exception)
+                    {
+                        try
+                        {
+                            masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.Other, null);
+                        }
+                        catch (Exception)
+                        {
+                            masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.Media, null);
+                        }
+                    }
                 }
-                catch (Exception) // Win 7/8 compatibility issue https://social.msdn.microsoft.com/Forums/en-US/4989237b-814c-4a7a-8a35-00714d36b327/xaudio2-how-to-get-device-id-for-mastering-voice?forum=windowspro-audiodevelopment
+                else
                 {
-                    masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device == Engine.Audio.DefaultDevice ? null : (@"\\?\swd#mmdevapi#" + _Device.Id.ToLower() + @"#{e6327cad-dcec-4949-ae8a-991e976a79d2}"));
+                    try
+                    {
+                        masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, _Device.Id);
+                    }
+                    catch (Exception) // Win 7/8 compatibility issue https://social.msdn.microsoft.com/Forums/en-US/4989237b-814c-4a7a-8a35-00714d36b327/xaudio2-how-to-get-device-id-for-mastering-voice?forum=windowspro-audiodevelopment
+                    {
+                        masteringVoice = xaudio2.CreateMasteringVoice(0, 0, AudioStreamCategory.GameEffects, @"\\?\swd#mmdevapi#" + _Device.Id.ToLower() + @"#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
+                    }
                 }
 
                 waveFormat  = targetWaveFormat;
@@ -737,10 +796,13 @@ public class Audio : NotifyPropertyChanged
                         onRecreateSourceVoice: OnRecreateSourceVoice,
                         onFullRebuild: OnFullRebuild);
                 }
+
+                lastInitializationError = null;
             }
             catch (Exception e)
             {
-                player.Log.Error($"Audio initialization failed ({e.Message})");
+                lastInitializationError = $"{e.GetType().Name}: {e.Message} (hr=0x{e.HResult:X8})";
+                player.Log.Error($"Audio initialization failed ({lastInitializationError})");
                 DisposeCore(clearFailureLatch: false);
             }
         }
@@ -752,7 +814,10 @@ public class Audio : NotifyPropertyChanged
         lock (locker)
         {
             if (clearFailureLatch)
+            {
                 voiceLifecycle.Reset();
+                lastInitializationError = null;
+            }
             else
                 voiceLifecycle.ResetActiveState();
             if (xaudio2 == null)
@@ -801,6 +866,9 @@ public class Audio : NotifyPropertyChanged
 
                 framesDisplayed++;
 
+                ulong played = sourceVoice.State.SamplesPlayed;
+                if (submittedSamples < played)
+                    submittedSamples = played;
                 submittedSamples += (ulong) (aFrame.dataLen / audioDec.SampleBytes);
                 SamplesAdded?.Invoke(this, aFrame);
 
@@ -879,8 +947,7 @@ public class Audio : NotifyPropertyChanged
         sampleFormat    = null;
         Volatile.Write(ref isOpened, false);
 
-        lock (locker)
-            voiceLifecycle.ClearFailureLatch();
+        ClearInitializationFailureLatch();
         ClearBuffer();
         player.UIAdd(uiAction);
     }
@@ -892,8 +959,7 @@ public class Audio : NotifyPropertyChanged
             return;
         }
 
-        lock (locker)
-            voiceLifecycle.ClearFailureLatch();
+        ClearInitializationFailureLatch();
 
         Volatile.Write(ref streamIndex, decoder.AudioStream.StreamIndex);
         codec           = decoder.AudioStream.Codec;
@@ -912,8 +978,7 @@ public class Audio : NotifyPropertyChanged
     
     internal void Enable()
     {
-        lock (locker)
-            voiceLifecycle.ClearFailureLatch();
+        ClearInitializationFailureLatch();
 
         if (decoder == null || player.Status == Status.Stopped ||
             (decoder.Playlist?.Selected == null && decoder.VideoDemuxer.Disposed && decoder.AudioDemuxer.Disposed))

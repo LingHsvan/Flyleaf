@@ -55,6 +55,37 @@ public unsafe partial class AudioDecoder : DecoderBase
     int                     cBufSamples;
     int                     cBufFrames;
     internal bool           resyncWithVideoRequired;
+    long                    seekTargetTime = AV_NOPTS_VALUE;
+
+    /// <summary>Cushion subtracted from an explicit audio seek target so frames just before the seek point are preserved (100ms).</summary>
+    public const long       SeekResyncCushionTicks = 100L * 10_000;
+
+    /// <summary>
+    /// Computes the timestamp floor used to discard stale audio packets or frames during post-seek resynchronization.
+    /// Combines <paramref name="videoStartTime"/> and an explicit <paramref name="audioSeekTargetTime"/> minus <see cref="SeekResyncCushionTicks"/>.
+    /// </summary>
+    public static long ResolveResyncTargetTicks(long videoStartTime, long audioSeekTargetTime)
+    {
+        long effectiveAudioTarget = audioSeekTargetTime != AV_NOPTS_VALUE
+            ? Math.Max(0, audioSeekTargetTime - SeekResyncCushionTicks)
+            : AV_NOPTS_VALUE;
+
+        if (videoStartTime == AV_NOPTS_VALUE)
+            return effectiveAudioTarget;
+        if (effectiveAudioTarget == AV_NOPTS_VALUE)
+            return videoStartTime;
+        return Math.Max(videoStartTime, effectiveAudioTarget);
+    }
+
+    internal void SetSeekResyncTarget(long targetTicks)
+    {
+        Volatile.Write(ref seekTargetTime, targetTicks >= 0 ? targetTicks : AV_NOPTS_VALUE);
+        if (targetTicks >= 0)
+            resyncWithVideoRequired = true;
+    }
+
+    internal void ClearSeekResyncTarget()
+        => Volatile.Write(ref seekTargetTime, AV_NOPTS_VALUE);
 
     public AudioDecoder(Config config, int uniqueId = -1, VideoDecoder syncDecoder = null) : base(config, uniqueId)
         => VideoDecoder = syncDecoder;
@@ -123,6 +154,13 @@ public unsafe partial class AudioDecoder : DecoderBase
 
         filledFromCodec = false;
         expectingPts    = AV_NOPTS_VALUE;
+        ClearSeekResyncTarget();
+        SampleFormat       = AVSampleFormat.None;
+        SampleRate         = 0;
+        SampleBytes        = 0;
+        SampleRateTimebase = 0;
+        channelLayout      = default;
+        ChannelLayoutStr   = null;
         try { RawPacketFlushed?.Invoke(); } catch { }
     }
     RawAudioPacketTap rawPacketTap;
@@ -416,11 +454,15 @@ public unsafe partial class AudioDecoder : DecoderBase
                 {
                     if (resyncWithVideoRequired)
                     {
+                        long explicitTarget = Volatile.Read(ref seekTargetTime);
                         int flushEpochBeforeWait = Volatile.Read(ref rawFlushEpoch);
-                        Monitor.Exit(lockCodecCtx);
-                        while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
-                            Thread.Sleep(10);
-                        Monitor.Enter(lockCodecCtx);
+                        if (explicitTarget == AV_NOPTS_VALUE)
+                        {
+                            Monitor.Exit(lockCodecCtx);
+                            while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired && Volatile.Read(ref seekTargetTime) == AV_NOPTS_VALUE)
+                                Thread.Sleep(10);
+                            Monitor.Enter(lockCodecCtx);
+                        }
 
                         // Flush occurred while waiting: drop the stale pre-flush packet in finally.
                         if (Volatile.Read(ref rawFlushEpoch) != flushEpochBeforeWait)
@@ -439,21 +481,22 @@ public unsafe partial class AudioDecoder : DecoderBase
                             continue;
                         }
 
-                        long videoStart = VideoDecoder.StartTime;
-                        if (resyncWithVideoRequired && videoStart != AV_NOPTS_VALUE)
+                        long syncFloor = ResolveResyncTargetTicks(VideoDecoder.StartTime, Volatile.Read(ref seekTargetTime));
+                        if (resyncWithVideoRequired && syncFloor != AV_NOPTS_VALUE)
                         {
                             long syncRawTs = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
                             if (syncRawTs != AV_NOPTS_VALUE && AudioStream != null)
                             {
                                 long endTs = (long)((syncRawTs + Math.Max(0, packet->duration)) * AudioStream.Timebase) - demuxer.StartTime + Delay;
-                                if (endTs < videoStart)
+                                if (endTs < syncFloor)
                                 {
-                                    if (CanTrace) Log.Trace($"Drops raw packet {TicksToTime(endTs)} (< V: {TicksToTime(videoStart)})");
+                                    if (CanTrace) Log.Trace($"Drops raw packet {TicksToTime(endTs)} (< target: {TicksToTime(syncFloor)})");
                                     av_packet_unref(packet);
                                     av_packet_free(&packet);
                                     continue;
                                 }
                                 resyncWithVideoRequired = false;
+                                ClearSeekResyncTarget();
                             }
                         }
                     }
@@ -577,22 +620,30 @@ public unsafe partial class AudioDecoder : DecoderBase
 
                     if (resyncWithVideoRequired)
                     {
-                        Monitor.Exit(lockCodecCtx);
-                        // TODO: in case of long distance will spin (CPU issue), possible reseek?
-                        while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired)
-                            Thread.Sleep(10);
-                        Monitor.Enter(lockCodecCtx);
-                        
+                        long explicitTarget = Volatile.Read(ref seekTargetTime);
+                        if (explicitTarget == AV_NOPTS_VALUE)
+                        {
+                            Monitor.Exit(lockCodecCtx);
+                            // TODO: in case of long distance will spin (CPU issue), possible reseek?
+                            while (Status == Status.Running && VideoDecoder.StartTime == AV_NOPTS_VALUE && VideoDecoder.IsRunning && resyncWithVideoRequired && Volatile.Read(ref seekTargetTime) == AV_NOPTS_VALUE)
+                                Thread.Sleep(10);
+                            Monitor.Enter(lockCodecCtx);
+                        }
+
+                        long syncFloor = ResolveResyncTargetTicks(VideoDecoder.StartTime, Volatile.Read(ref seekTargetTime));
                         long ts = (long)((frame->pts + frame->duration) * AudioStream.Timebase) - demuxer.StartTime + Delay;
 
-                        if (ts < VideoDecoder.StartTime)
+                        if (syncFloor != AV_NOPTS_VALUE && ts < syncFloor)
                         {
-                            if (CanTrace) Log.Trace($"Drops {TicksToTime(ts)} (< V: {TicksToTime(VideoDecoder.StartTime)})");
+                            if (CanTrace) Log.Trace($"Drops {TicksToTime(ts)} (< target: {TicksToTime(syncFloor)})");
                             av_frame_unref(frame);
                             continue;
                         }
                         else
+                        {
                             resyncWithVideoRequired = false;
+                            ClearSeekResyncTarget();
+                        }
                     }
 
                     lock (lockSpeed)

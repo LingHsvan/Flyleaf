@@ -236,6 +236,7 @@ public unsafe partial class DecoderContext : PluginHandler
         if (ms == -1) ms = GetCurTimeMs();
 
         AudioDecoder.resyncWithVideoRequired = false; // Temporary to avoid dead lock on AudioDecoder.lockCodecCtx
+        AudioDecoder.ClearSeekResyncTarget();
 
         lock (VideoDecoder.lockActions)
         lock (AudioDecoder.lockActions)
@@ -342,6 +343,11 @@ public unsafe partial class DecoderContext : PluginHandler
                     ret = AudioDemuxer.Seek(seekTimestamp, forward, -1, cancellationToken);
 
             AudioDecoder.Flush();
+
+            if (!AudioDemuxer.IsLive && !AudioDemuxer.IsHLSLive && ms > 0)
+                AudioDecoder.SetSeekResyncTarget(ms * 10_000L);
+            else
+                AudioDecoder.ClearSeekResyncTarget();
 
             if (ShouldStartAudioAfterSeek(Interrupt, VideoDecoder.IsRunning, player?.IsPlaying == true))
             {

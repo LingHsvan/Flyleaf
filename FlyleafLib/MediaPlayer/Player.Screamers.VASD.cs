@@ -681,7 +681,7 @@ unsafe partial class Player
                 if (CanInfo) Log.Info($"[V] Started at {TicksToTimeMini(vFrame.Timestamp)}]" + (aFrame == null ? "" : $" [A: {TicksToTimeMini(aFrame.Timestamp)}]"));
                 sw.Restart();
                 lastBufferCompletedMonoMs = Environment.TickCount64;
-                if (!wasExternalAudio && Audio.IsOpenedRealtime && Audio.Enabled && !ExternalAudioActive)
+                if (!wasExternalAudio && !isAudioSwitch && Audio.IsOpenedRealtime && Audio.Enabled && !ExternalAudioActive)
                     StartScreamerVASDAudio();
             }
 
@@ -1165,11 +1165,22 @@ unsafe partial class Player
                     }
 
                     if (CanDebug) Log.Debug($"[A] Suppressing out-of-range frame ({TicksToTimeMini(waitTicks)})");
+                    if (waitTicks < LARGE_GAP_EARLY && !AudioDemuxer.IsLive && !AudioDemuxer.IsHLSLive)
+                    {
+                        long liveAudioTargetTicks = startTicks + (long)((elapsedTicks + delayTicks) * effSpeed);
+                        if (liveAudioTargetTicks > 0)
+                            AudioDecoder.SetSeekResyncTarget(liveAudioTargetTicks);
+                        Thread.Sleep(5);
+                        continue;
+                    }
                     Thread.Sleep(50);
                     continue;
                 }
                 else if (waitTicks > 10_0000) // Not yet
+                {
+                    Thread.Sleep(Math.Min(10, Math.Max(1, (int)(waitTicks / 10_000))));
                     continue;
+                }
                 else if (waitTicks < -10_0000) // Drop frames to get closer
                 {
                     var dropsBefore = Audio.framesDropped;
@@ -1201,6 +1212,7 @@ unsafe partial class Player
                 if (decodedDuration < MIN_DEC_BUFFER)
                 {
                     if (CanDebug) Log.Debug($"[A] Resync requires more buffer ({TicksToTimeMini(decodedDuration)})");
+                    Thread.Sleep(2);
                     continue;
                 }
 
@@ -1247,6 +1259,7 @@ unsafe partial class Player
             }
         }
         
+        aFrame = null;
         isScreamerVASDAudio = false;
         Audio.ClearBuffer();
 
@@ -1412,6 +1425,7 @@ unsafe partial class Player
         while(isScreamerVASDAudio)
             Thread.Sleep(2);
 
+        aFrame = null;
         stopScreamerVASDAudio = false;
     }
 
