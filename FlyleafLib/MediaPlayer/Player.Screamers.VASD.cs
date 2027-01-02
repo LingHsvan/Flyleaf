@@ -19,11 +19,17 @@ unsafe partial class Player
     /// <summary>
     /// Optional external audio master clock (e.g., WinRT Dolby Atmos or WASAPI Exclusive IEC 61937 passthrough).
     /// When active, ScreamerVASD skips internal XAudio2 playback and synchronizes video frames against this clock.
+    /// Clearing an active external clock safely wakes native audio playback when Flyleaf is playing.
     /// </summary>
     public IExternalAudioClock ExternalAudioClock
     {
         get => externalAudioClock;
-        set => externalAudioClock = value;
+        set
+        {
+            var prev = Interlocked.Exchange(ref externalAudioClock, value);
+            if (prev != null && value == null && !IsDisposed)
+                EnsureNativeAudioStarted();
+        }
     }
 
     /// <summary>
@@ -299,7 +305,7 @@ unsafe partial class Player
          *  we currently use isOpened only (as two statuses)
          */
 
-        bool gotAudio       = !Audio.IsOpened || !Audio.Enabled || ExternalAudioActive || Config.Playback.MaxLatency != 0;
+        bool gotAudio       = !Audio.IsOpenedRealtime || !Audio.Enabled || ExternalAudioActive || Config.Playback.MaxLatency != 0;
         bool gotVideo       = false;
         bool shouldStop     = false;
         bool showOneFrame   = true;
@@ -314,7 +320,7 @@ unsafe partial class Player
         VideoDemuxer.Start();
         VideoDecoder.Start();
 
-        if (Audio.isOpened && Audio.Enabled)
+        if (Audio.IsOpenedRealtime && Audio.Enabled)
         {
             if (AudioDecoder.OnVideoDemuxer)
                 AudioDecoder.Start();
@@ -378,7 +384,7 @@ unsafe partial class Player
             if (!gotVideo && !showOneFrame && vFrames.TryDequeue(out vFrame))
                 gotVideo = true;
 
-            if (!gotAudio && (!Audio.isOpened || !Audio.Enabled || ExternalAudioActive))
+            if (!gotAudio && (!Audio.IsOpenedRealtime || !Audio.Enabled || ExternalAudioActive))
                 gotAudio = true;
 
             if (!gotAudio && aFrame == null && !AudioDecoder.Frames.IsEmpty)
@@ -393,7 +399,7 @@ unsafe partial class Player
                     audioResyncTried = true;
                 }
 
-                if (!gotAudio && aFrame != null && Audio.isOpened) // Could be closed from invalid sample rate
+                if (!gotAudio && aFrame != null && Audio.IsOpenedRealtime) // Could be closed from invalid sample rate
                 {   // TODO: Peek last frame and even packets (during Ads we might get a lot of early/late invalida packets)
                     long aDeviceDelay = Audio.GetDeviceDelay();
                     const long LARGE_AUDIO_ALIGN_TICKS = 5_000L * 10_000;
@@ -675,7 +681,7 @@ unsafe partial class Player
                 if (CanInfo) Log.Info($"[V] Started at {TicksToTimeMini(vFrame.Timestamp)}]" + (aFrame == null ? "" : $" [A: {TicksToTimeMini(aFrame.Timestamp)}]"));
                 sw.Restart();
                 lastBufferCompletedMonoMs = Environment.TickCount64;
-                if (!wasExternalAudio && Audio.isOpened && Audio.Enabled && !ExternalAudioActive)
+                if (!wasExternalAudio && Audio.IsOpenedRealtime && Audio.Enabled && !ExternalAudioActive)
                     StartScreamerVASDAudio();
             }
 
@@ -1091,7 +1097,7 @@ unsafe partial class Player
 
         while (!stopScreamerVASDAudio)
         {
-            if (ExternalAudioActive || !Audio.isOpened || !Audio.Enabled)
+            if (ExternalAudioActive || !Audio.IsOpenedRealtime || !Audio.Enabled)
                 break;
 
             if (aFrame == null)
@@ -1246,6 +1252,104 @@ unsafe partial class Player
 
         if (CanInfo) Log.Info($"[A] Finished at {TicksToTimeMini(curTime)}");
     }
+    /// <summary>
+    /// Actions planned by <see cref="PlanEnsureNativeAudioStarted"/> to restore native XAudio2 playback.
+    /// </summary>
+    public readonly record struct EnsureNativeAudioPlan(
+        bool StartDemuxerAndDecoder,
+        bool EnsureAudioDeviceInitialized,
+        bool StartAudioScreamer);
+
+    /// <summary>
+    /// Evaluates which native audio pipeline components must be started or initialized to resume XAudio2 playback.
+    /// </summary>
+    public static EnsureNativeAudioPlan PlanEnsureNativeAudioStarted(
+        Status status,
+        bool requiresBuffering,
+        bool externalAudioActive,
+        bool audioOpenedRealtime,
+        bool audioEnabled,
+        bool audioDecoderDisposed,
+        bool audioDecoderRunning,
+        bool onVideoDemuxer,
+        bool audioDemuxerDisposed,
+        bool audioDemuxerRunning,
+        bool audioDeviceReady,
+        bool videoOpened,
+        bool screamerAudioRunning)
+    {
+        if (status != Status.Playing || externalAudioActive || !audioOpenedRealtime || !audioEnabled)
+            return default;
+
+        bool startDemuxerAndDecoder = (!audioDecoderDisposed && !audioDecoderRunning)
+            || (!onVideoDemuxer && !audioDemuxerDisposed && !audioDemuxerRunning);
+        bool ensureVoice = !audioDeviceReady;
+        bool startScreamer = !requiresBuffering && videoOpened && !screamerAudioRunning;
+        return new EnsureNativeAudioPlan(startDemuxerAndDecoder, ensureVoice, startScreamer);
+    }
+
+    /// <summary>
+    /// Ensures native audio demuxing, decoding, XAudio2 voice initialization, and the ScreamerVASDAudio thread
+    /// are active after transitioning away from an external audio clock. Does not restart an already running thread.
+    /// </summary>
+    public bool EnsureNativeAudioStarted()
+    {
+        if (IsDisposed || Audio == null || decoder == null)
+            return false;
+
+        var prePlan = PlanEnsureNativeAudioStarted(
+            status,
+            requiresBuffering,
+            ExternalAudioActive,
+            Audio.IsOpenedRealtime,
+            Audio.Enabled,
+            AudioDecoder.Disposed,
+            AudioDecoder.IsRunning,
+            AudioDecoder.OnVideoDemuxer,
+            AudioDemuxer.Disposed,
+            AudioDemuxer.IsRunning,
+            Audio.IsDeviceReady,
+            decoder.VideoStream != null,
+            isScreamerVASDAudio && !stopScreamerVASDAudio);
+
+        if (prePlan.StartDemuxerAndDecoder && !decoder.Interrupt)
+        {
+            if (!AudioDecoder.OnVideoDemuxer && !AudioDemuxer.Disposed && !AudioDemuxer.IsRunning)
+                AudioDemuxer.Start();
+            if (!AudioDecoder.Disposed && !AudioDecoder.IsRunning)
+                AudioDecoder.Start();
+        }
+
+        if (prePlan.EnsureAudioDeviceInitialized)
+            Audio.EnsureInitializedFromDecoder();
+
+        lock (lockScreamerVASDAudio)
+        {
+            var lockedPlan = PlanEnsureNativeAudioStarted(
+                status,
+                requiresBuffering,
+                ExternalAudioActive,
+                Audio.IsOpenedRealtime,
+                Audio.Enabled,
+                AudioDecoder.Disposed,
+                AudioDecoder.IsRunning,
+                AudioDecoder.OnVideoDemuxer,
+                AudioDemuxer.Disposed,
+                AudioDemuxer.IsRunning,
+                Audio.IsDeviceReady,
+                decoder.VideoStream != null,
+                isScreamerVASDAudio && !stopScreamerVASDAudio);
+
+            if (lockedPlan.StartAudioScreamer)
+            {
+                StartScreamerVASDAudioLocked();
+                return true;
+            }
+
+            return isScreamerVASDAudio && !stopScreamerVASDAudio;
+        }
+    }
+
     void TransitionMasterClockInPlace(
         IExternalAudioClock extClock,
         bool isExternalNow,
@@ -1273,28 +1377,29 @@ unsafe partial class Player
             sw.Restart();
             resyncGuard.Reset();
             ResetAudioGapGuard();
-            if (Audio.isOpened && Audio.Enabled)
-                StartScreamerVASDAudio();
+            EnsureNativeAudioStarted();
         }
     }
     void StartScreamerVASDAudio()
     {
         lock (lockScreamerVASDAudio)
-        {
-            if (!Audio.isOpened || !Audio.Enabled || ExternalAudioActive)
-                return;
+            StartScreamerVASDAudioLocked();
+    }
+    void StartScreamerVASDAudioLocked()
+    {
+        if (!Audio.IsOpenedRealtime || !Audio.Enabled || ExternalAudioActive)
+            return;
 
-            StopScreamerVASDAudioLocked();
-            isScreamerVASDAudio = true;
-            Thread t = new(ScreamerVASDAudio) // try-catch
-            {
-                #if DEBUG
-                Name            = $"[#{PlayerId}] [A] Playback",
-                #endif
-                IsBackground    = true
-            };
-            t.Start();
-        }
+        StopScreamerVASDAudioLocked();
+        isScreamerVASDAudio = true;
+        Thread t = new(ScreamerVASDAudio) // try-catch
+        {
+            #if DEBUG
+            Name            = $"[#{PlayerId}] [A] Playback",
+            #endif
+            IsBackground    = true
+        };
+        t.Start();
     }
     void StopScreamerVASDAudio()
     {

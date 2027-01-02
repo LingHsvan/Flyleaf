@@ -577,7 +577,7 @@ public class Audio : NotifyPropertyChanged
 
             var audioDec = decoder?.AudioDecoder;
             bool decoderActive = decoder?.AudioStream != null && audioDec != null && !audioDec.Disposed;
-            if (!AudioVoiceLifecycle.ShouldAllowInitialize(Volatile.Read(ref isOpened), fromFormatChanged, decoderActive))
+            if (!AudioVoiceLifecycle.ShouldAllowInitialize(IsOpenedRealtime, fromFormatChanged, decoderActive))
                 return;
 
             AudioPcmFormatSpec targetFormat;
@@ -727,7 +727,7 @@ public class Audio : NotifyPropertyChanged
                 else
                 {
                     voiceLifecycle.Initialize(
-                        isOpened: Volatile.Read(ref isOpened),
+                        isOpened: IsOpenedRealtime,
                         fromFormatChanged: fromFormatChanged,
                         decoderActive: decoderActive,
                         targetFormat: targetFormat,

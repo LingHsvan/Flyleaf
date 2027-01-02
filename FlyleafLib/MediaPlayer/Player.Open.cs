@@ -508,7 +508,7 @@ unsafe partial class Player
         {
             StopScreamerVASDAudioLocked();
             Audio.SetEnabled(false);
-            if (Audio.IsOpened)
+            if (Audio.IsOpenedRealtime)
                 Audio.Disable();
         }
     }
@@ -914,7 +914,7 @@ unsafe partial class Player
                         status,
                         requiresBuffering,
                         ExternalAudioActive,
-                        Audio.IsOpened,
+                        Audio.IsOpenedRealtime,
                         Audio.Enabled,
                         decoder.VideoStream != null))
                     StartScreamerVASDAudio();

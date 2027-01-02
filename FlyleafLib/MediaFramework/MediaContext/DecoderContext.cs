@@ -313,6 +313,12 @@ public unsafe partial class DecoderContext : PluginHandler
     public int SeekAudio(long ms = -1, bool forward = false)
         => SeekAudio(ms, forward, default);
 
+    /// <summary>
+    /// Determines whether <see cref="SeekAudio(long, bool)"/> should start the audio demuxer and decoder after seeking.
+    /// </summary>
+    public static bool ShouldStartAudioAfterSeek(bool interrupt, bool videoDecoderRunning, bool playerIsPlaying)
+        => !interrupt && (videoDecoderRunning || playerIsPlaying);
+
     internal int SeekAudio(long ms, bool forward, CancellationToken cancellationToken)
     {
         int ret = 0;
@@ -337,7 +343,7 @@ public unsafe partial class DecoderContext : PluginHandler
 
             AudioDecoder.Flush();
 
-            if (!Interrupt && VideoDecoder.IsRunning)
+            if (ShouldStartAudioAfterSeek(Interrupt, VideoDecoder.IsRunning, player?.IsPlaying == true))
             {
                 AudioDemuxer.Start();
                 AudioDecoder.Start();
