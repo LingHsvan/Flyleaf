@@ -13,14 +13,39 @@ public unsafe class Interrupter
     internal InterruptReason Reason => reason;
 
     Demuxer demuxer;
+    volatile Interrupter redirectTarget;
     Stopwatch sw = new();
     internal AVIOInterruptCB.Callback interruptClbk;
     long curTimeoutMs;
     CancellationToken requestCancellation;
     volatile InterruptReason reason;
 
+    internal Interrupter RedirectTarget => redirectTarget;
+
+    internal void RedirectTo(Interrupter target)
+    {
+        if (target == null || ReferenceEquals(this, target))
+            return;
+
+        // 跟随至最终宿主并防成环；置空 demuxer 以允许已交接的空 staging Demuxer 尽快被回收。
+        var current = target;
+        while (current.redirectTarget is { } next && !ReferenceEquals(next, current))
+        {
+            if (ReferenceEquals(next, this))
+                return;
+            current = next;
+        }
+        redirectTarget = current;
+        demuxer = null;
+    }
+
+    internal int InvokeShouldInterrupt() => ShouldInterrupt(null);
+
     internal int ShouldInterrupt(void* opaque)
     {
+        if (redirectTarget is { } target)
+            return target.ShouldInterrupt(opaque);
+
         if (reason != InterruptReason.None)
             return 1;
 

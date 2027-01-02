@@ -164,6 +164,11 @@ public unsafe partial class Demuxer : RunThreadBase
     // Required for passing AV Options and HTTP Query params to the underlying contexts
     AVFormatContext.IOOpen  ioopen;
     AVFormatContext.IOOpen  ioopenDefault;
+    volatile Demuxer        ioopenRedirectTarget;
+    readonly List<Interrupter>
+                            adoptedInterrupters     = [];
+    readonly List<AVFormatContext.IOOpen>
+                            adoptedIoOpens          = [];
     AVDictionary*           avoptCopy;
     Dictionary<string, string>
                             queryParams;
@@ -277,6 +282,13 @@ public unsafe partial class Demuxer : RunThreadBase
         return wallAheadTicks > 0 && wallAheadTicks <= MaxForwardKeyframeWaitMs * 10_000L;
     }
 
+    void ReleaseAdoptedCallbacks()
+    {
+        // 仅在 avformat_close_input(&fmtCtx) 完成后调用，确保 FFmpeg 私有 AVIOContext/URLContext 已销毁。
+        adoptedInterrupters.Clear();
+        adoptedIoOpens.Clear();
+    }
+
     /// <summary>
     /// Transfers the opened native format context, stream metadata, and prebuffered video packets
     /// from a paused <paramref name="staging"/> demuxer into <c>this</c>, keeping <c>this</c> and
@@ -332,6 +344,7 @@ public unsafe partial class Demuxer : RunThreadBase
                 Interrupter.CloseRequest();
                 fixed (AVFormatContext** ptr = &fmtCtx) { avformat_close_input(ptr); fmtCtx = null; }
             }
+            ReleaseAdoptedCallbacks();
 
             if (avoptCopy != null) fixed (AVDictionary** ptr = &avoptCopy) av_dict_free(ptr);
             if (packet != null) fixed (AVPacket** ptr = &packet) av_packet_free(ptr);
@@ -357,10 +370,34 @@ public unsafe partial class Demuxer : RunThreadBase
             ioopenDefault = staging.ioopenDefault;
             staging.ioopenDefault = null;
 
+            // FFmpeg copies AVIOInterruptCB by value into private FFIOContext/URLContext instances not exposed
+            // by the public ABI. Keep staging's delegate alive until avformat_close_input and redirect calls to this.
+            staging.Interrupter.RedirectTo(Interrupter);
+            adoptedInterrupters.Add(staging.Interrupter);
+            if (staging.adoptedInterrupters.Count > 0)
+            {
+                foreach (var prev in staging.adoptedInterrupters)
+                {
+                    prev.RedirectTo(Interrupter);
+                    adoptedInterrupters.Add(prev);
+                }
+                staging.adoptedInterrupters.Clear();
+            }
+
             if (Config.AllowInterrupts)
                 fmtCtx->interrupt_callback.callback = Interrupter.interruptClbk;
             if (Config.FormatOptToUnderlying && ioopenDefault != null)
+            {
                 fmtCtx->io_open = ioopen;
+                staging.ioopenRedirectTarget = this;
+                if (staging.ioopen != null)
+                    adoptedIoOpens.Add(staging.ioopen);
+                if (staging.adoptedIoOpens.Count > 0)
+                {
+                    adoptedIoOpens.AddRange(staging.adoptedIoOpens);
+                    staging.adoptedIoOpens.Clear();
+                }
+            }
 
             Url = staging.Url;
             Name = staging.Name;
@@ -502,6 +539,7 @@ public unsafe partial class Demuxer : RunThreadBase
                     Interrupter.CloseRequest();
                     fixed (AVFormatContext** ptr = &fmtCtx) { avformat_close_input(ptr); fmtCtx = null; }
                 }
+                ReleaseAdoptedCallbacks();
 
                 if (avoptCopy != null) fixed (AVDictionary** ptr = &avoptCopy) av_dict_free(ptr);
                 if (packet != null) fixed (AVPacket** ptr = &packet) av_packet_free(ptr);
@@ -778,6 +816,9 @@ public unsafe partial class Demuxer : RunThreadBase
 
     int IOOpen(AVFormatContext* s, AVIOContext** pb, byte* urlb, IOFlags flags, AVDictionary** avFmtOpts)
     {
+        if (ioopenRedirectTarget is { } target)
+            return target.IOOpen(s, pb, urlb, flags, avFmtOpts);
+
         int ret;
         AVDictionaryEntry *t = null;
 
