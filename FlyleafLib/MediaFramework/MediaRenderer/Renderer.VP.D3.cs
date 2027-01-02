@@ -217,8 +217,11 @@ public unsafe partial class Renderer
             vc.VideoProcessorSetOutputColorSpace(vp, d3ColorOut);
         }
 
-        trueHdrSurface?.Dispose();
-        trueHdrSurface = null;
+        lock (lockRenderLoops)
+        {
+            trueHdrSurface?.Dispose();
+            trueHdrSurface = null;
+        }
 
         if (IsTrueHdrEligibleForInput())
             TryEnableTrueHdrD3();
@@ -830,8 +833,11 @@ public unsafe partial class Renderer
 
         SwapChain.VPOV?.Dispose();
         SwapChain.VPOV = null;
-        trueHdrSurface?.Dispose();
-        trueHdrSurface = null;
+        lock (lockRenderLoops)
+        {
+            trueHdrSurface?.Dispose();
+            trueHdrSurface = null;
+        }
         SetSize();
         try
         {
@@ -1040,7 +1046,7 @@ public unsafe partial class Renderer
         vpsa[0].InputSurface= frame.VPIV;
         vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
 
-        if (!TrueHDR && trueHdrFaultTracker.TryConsumeRecoveryRetry(Environment.TickCount64) && IsTrueHdrEligibleForInput())
+        if (!TrueHDR && IsTrueHdrEligibleForInput() && trueHdrFaultTracker.TryConsumeRecoveryRetry(Environment.TickCount64))
             VPRequest(VPRequestType.UpdateSwapChain | VPRequestType.ReConfigVP);
 
         if (TrueHDR)

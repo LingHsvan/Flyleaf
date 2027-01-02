@@ -187,7 +187,7 @@ public unsafe partial class Renderer
                 vpsa[0].OutputIndex = vpsa[0].InputFrameOrField = secondField ? 1u : 0u;
                 if (TrueHDR && chain.HDR)
                 {
-                    if (!TryRenderTrueHdrBridge(chain.BackBufferRtv, (uint)width, (uint)height, padding, ref chain.D3Padding, ref chain.TrueHdrSurface, viewport, SwapChain?.BackBufferRtv))
+                    if (!TryRenderTrueHdrBridge(chain.BackBufferRtv, (uint)width, (uint)height, padding, ref chain.D3Padding, ref chain.TrueHdrSurface, viewport, chain.BackBufferRtv))
                     {
                         context.ClearRenderTargetView(chain.BackBufferRtv, ucfg.flBackColor);
                         if (SwapChain.HDR)

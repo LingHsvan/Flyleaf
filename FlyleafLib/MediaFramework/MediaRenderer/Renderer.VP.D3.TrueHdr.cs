@@ -144,17 +144,20 @@ public unsafe partial class Renderer
         }
     }
 
-    internal bool IsTrueHdrEligibleForInput() =>
+    internal bool IsTrueHdrRequestedForInput() =>
         ucfg.AllowHDRSwapchain &&
         ucfg.TrueHDR &&
         trueHdrNvidiaAvailable &&
-        !trueHdrFaultTracker.IsSuspended(Environment.TickCount64) &&
         displayHDREnabled &&
         scfg != null &&
         scfg.HDRFormat == HDRFormat.None &&
         !FLDoviSupported() &&
         scfg.ColorSpace != ColorSpace.BT2020 &&
         scfg.ColorType == ColorType.YUV;
+
+    internal bool IsTrueHdrEligibleForInput() =>
+        IsTrueHdrRequestedForInput() &&
+        !trueHdrFaultTracker.IsSuspended(Environment.TickCount64);
 
     internal void UpdateTrueHDR()
     {
@@ -228,8 +231,11 @@ public unsafe partial class Renderer
             RaiseUI(nameof(TrueHDR));
         }
 
-        trueHdrSurface?.Dispose();
-        trueHdrSurface = null;
+        lock (lockRenderLoops)
+        {
+            trueHdrSurface?.Dispose();
+            trueHdrSurface = null;
+        }
         DisposeSecondaryTrueHdrSurfaces();
 
         try
